@@ -25,6 +25,21 @@ def _optional_float(row, name: str) -> float | None:
         return None
     return float(value)
 
+
+def _boxes(row) -> list | None:
+    if "boxes_json" not in row.keys():
+        return None
+    raw = row["boxes_json"]
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, list):
+        return None
+    return parsed
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
@@ -159,6 +174,7 @@ class Database:
         await self._add_column("jobs", "speech_transcript_json", "TEXT NOT NULL DEFAULT '[]'")
         await self._add_column("jobs", "speech_judge", "TEXT NOT NULL DEFAULT ''")
         await self._add_column("jobs", "retry_part", "TEXT NOT NULL DEFAULT ''")
+        await self._add_column("findings", "boxes_json", "TEXT")
 
     async def _add_column(self, table: str, name: str, declaration: str) -> None:
         cursor = await self.conn.execute(f"PRAGMA table_info({table})")
@@ -271,6 +287,7 @@ class Database:
                 item.sentence_start,
                 item.sentence_end,
                 item.next_start,
+                json.dumps(item.boxes, ensure_ascii=False) if item.boxes else None,
             )
             for item in findings
         ]
@@ -281,8 +298,9 @@ class Database:
                     """
                     INSERT INTO findings (
                         job_id, time_range, start_sec, end_sec, category, source, text,
-                        position, confidence, reason, note, sentence_start, sentence_end, next_start
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        position, confidence, reason, note, sentence_start, sentence_end, next_start,
+                        boxes_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
@@ -326,6 +344,7 @@ class Database:
                 sentence_start=_optional_float(row, "sentence_start"),
                 sentence_end=_optional_float(row, "sentence_end"),
                 next_start=_optional_float(row, "next_start"),
+                boxes=_boxes(row),
             )
             for row in rows
         ]

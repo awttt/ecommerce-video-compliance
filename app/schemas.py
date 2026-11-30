@@ -17,6 +17,7 @@ class Frame(BaseModel):
     start_sec: float
     end_sec: float
     path: str
+    crop: tuple[float, float, float, float] | None = None
 
 
 class RawHit(BaseModel):
@@ -32,6 +33,7 @@ class RawHit(BaseModel):
     sentence_start: float | None = None
     sentence_end: float | None = None
     next_start: float | None = None
+    boxes: list[dict] = Field(default_factory=list)
 
 
 class Finding(BaseModel):
@@ -52,6 +54,7 @@ class Finding(BaseModel):
     sentence_start: float | None = None
     sentence_end: float | None = None
     next_start: float | None = None
+    boxes: list[dict] | None = Field(default=None, exclude=True)
 
     def export_dict(self) -> dict[str, str]:
         return {

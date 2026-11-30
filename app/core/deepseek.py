@@ -16,6 +16,7 @@ from typing import Protocol
 
 import httpx
 
+from app.core.bbox import jpeg_size
 from app.core.parsing import extract_json, parse_frame_result, parse_speech_result
 from app.core.prompts import speech_system_prompt, speech_user_prompt, user_prompt, visual_system_prompt
 from app.core.rules import apply_rules
@@ -158,10 +159,11 @@ class DeepSeekRecognizer:
         budget = HttpBudget(max_http_per_logical_dispatch())
         try:
             encoded = await asyncio.to_thread(_encode_image, frame.path)
+            image_size = await asyncio.to_thread(jpeg_size, frame.path)
             body = self._body(frame, encoded, model)
             content = await self._complete_message(client, body, budget=budget)
             try:
-                hits = parse_frame_result(content, frame)
+                hits = parse_frame_result(content, frame, model=model, image_size=image_size)
             except ValueError:
                 log.warning("frame %s returned unparsed JSON, retrying", frame.index)
                 retry = self._body(frame, encoded, model)
@@ -170,7 +172,7 @@ class DeepSeekRecognizer:
                 retry["messages"].append({"role": "user", "content": _JSON_FIX})
                 content = await self._complete_message(client, retry, budget=budget)
                 try:
-                    hits = parse_frame_result(content, frame)
+                    hits = parse_frame_result(content, frame, model=model, image_size=image_size)
                 except ValueError:
                     log.warning("frame %s unparsed response: %s", frame.index, redact(content)[:300])
                     raise
@@ -409,6 +411,7 @@ class MockRecognizer:
                 reason="带货币符号且位于商品旁价格标签",
                 note="模拟识别，不是模型结果",
                 source="画面",
+                boxes=[{"t": round(frame.start_sec, 3), "x": 0.7, "y": 0.8, "w": 0.25, "h": 0.1}],
             )
         ]
         return apply_rules(hits, self.rules)

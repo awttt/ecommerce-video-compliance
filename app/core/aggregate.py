@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 
+from app.core.bbox import center_distance, iou
 from app.core.timeutil import format_range
 from app.schemas import MANUAL_REVIEW_NOTE, Finding, RawHit, is_manual_review
 
@@ -17,6 +18,8 @@ PICTURE_GAP = 2.0
 # 帧起止秒保留三位小数，按一帧算间隔时留出这点舍入。
 _FRAME_SLACK = 0.01
 _CATEGORY_ORDER = {"价格": 0, "规格": 1, "品牌": 2}
+_SAME_PLACE_IOU = 0.2
+_SAME_PLACE_DISTANCE = 0.25
 _PRICE_HEAD = re.compile(r"^(?P<mark>[¥￥$])?(?P<number>\d+(?:\.\d+)?)(?P<unit>元|块钱|块)?")
 _COLON_DECIMAL = re.compile(r"\d[:：]\d")
 
@@ -50,6 +53,56 @@ def _group_key(hit: RawHit) -> tuple[str, str, str]:
     return hit.category, text_key, source
 
 
+def _last_box(items: list[RawHit]) -> dict | None:
+    for item in reversed(items):
+        if item.boxes:
+            return item.boxes[-1]
+    return None
+
+
+def _split_by_place(grouped: list[RawHit]) -> list[list[RawHit]]:
+    """同一段文字在画面不同位置时分开。同一帧里的两条一定分开。没有框的跟时间最近的一簇。"""
+    clusters: list[list[RawHit]] = []
+    loose: list[RawHit] = []
+    for hit in sorted(grouped, key=lambda item: (item.start_sec, item.end_sec)):
+        if not hit.boxes:
+            loose.append(hit)
+            continue
+        box = hit.boxes[0]
+        best: list[RawHit] | None = None
+        best_score = -1.0
+        for cluster in clusters:
+            if any(abs(item.start_sec - hit.start_sec) < 1e-3 and item.boxes for item in cluster):
+                continue
+            ref = _last_box(cluster)
+            if ref is None:
+                continue
+            overlap = iou(box, ref)
+            if overlap < _SAME_PLACE_IOU and center_distance(box, ref) > _SAME_PLACE_DISTANCE:
+                continue
+            score = overlap - center_distance(box, ref)
+            if score > best_score:
+                best, best_score = cluster, score
+        if best is None:
+            clusters.append([hit])
+        else:
+            best.append(hit)
+    if not clusters:
+        return [loose] if loose else []
+    for hit in loose:
+        nearest = min(clusters, key=lambda cluster: min(abs(item.start_sec - hit.start_sec) for item in cluster))
+        nearest.append(hit)
+    return clusters
+
+
+def _collected_boxes(items: list[RawHit]) -> list[dict] | None:
+    boxes = [box for item in items for box in item.boxes]
+    boxes.sort(key=lambda box: box.get("t", 0))
+    if len(boxes) > 2000:
+        boxes = boxes[:2000]
+    return boxes or None
+
+
 def _gap_limit(source: str, sample_fps: float | None) -> float:
     if source != "画面":
         return MERGE_EPSILON
@@ -64,12 +117,23 @@ def aggregate(hits: list[RawHit], sample_fps: float | None = None) -> list[Findi
     for hit in hits:
         groups.setdefault(_group_key(hit), []).append(hit)
 
-    findings: list[Finding] = []
+    pieces: list[list[RawHit]] = []
     for grouped in groups.values():
         grouped.sort(key=lambda item: (item.start_sec, item.end_sec))
-        limit = _gap_limit(grouped[0].source or "画面", sample_fps)
-        current = [grouped[0]]
-        for hit in grouped[1:]:
+        source = grouped[0].source or "画面"
+        if source == "画面" and not is_manual_review(grouped[0].category):
+            pieces.extend(_split_by_place(grouped))
+        else:
+            pieces.append(grouped)
+
+    findings: list[Finding] = []
+    for piece in pieces:
+        if not piece:
+            continue
+        piece.sort(key=lambda item: (item.start_sec, item.end_sec))
+        limit = _gap_limit(piece[0].source or "画面", sample_fps)
+        current = [piece[0]]
+        for hit in piece[1:]:
             if hit.start_sec <= current[-1].end_sec + limit:
                 current.append(hit)
             else:
@@ -104,6 +168,7 @@ def refold_findings(findings: list[Finding], sample_fps: float | None = None) ->
             sentence_start=item.sentence_start,
             sentence_end=item.sentence_end,
             next_start=item.next_start,
+            boxes=list(item.boxes or []),
         )
         for item in findings
     ]
@@ -168,6 +233,7 @@ def _merge(items: list[RawHit]) -> Finding:
         sentence_start=_optional_min(item.sentence_start for item in items),
         sentence_end=_optional_max(item.sentence_end for item in items),
         next_start=_next_after(items, end),
+        boxes=_collected_boxes(items),
     )
 
 

@@ -1020,9 +1020,11 @@ async def extract_source_frames(
             # 输出按顺序编号。缺一张就对不回后面的时刻，整批放弃，避免把价格标到别的时间。
             log.warning("闪帧截图和检测到的时刻对不上，这批一闪而过的画面跳过")
             return []
+        magnified = False
         if span.crop is not None:
             try:
                 magnify_flash(path, span.crop)
+                magnified = True
             except Exception as exc:
                 log.warning("闪帧放大失败，这帧改用整张画面：%s", exc)
         frames.append(
@@ -1031,6 +1033,7 @@ async def extract_source_frames(
                 start_sec=span.start_sec,
                 end_sec=span.end_sec,
                 path=str(path),
+                crop=span.crop if magnified else None,
             )
         )
     return frames

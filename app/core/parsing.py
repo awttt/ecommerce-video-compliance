@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 
+from app.core.bbox import iou, normalize_box
 from app.core.exaggeration import clip_exaggeration
 from app.core.transcript import SpeechSentence
 from app.schemas import Frame, RawHit
@@ -86,7 +87,13 @@ def _json_variants(text: str):
         yield repaired
 
 
-def parse_frame_result(content: str, frame: Frame) -> list[RawHit]:
+def parse_frame_result(
+    content: str,
+    frame: Frame,
+    *,
+    model: str = "",
+    image_size: tuple[int, int] | None = None,
+) -> list[RawHit]:
     data = extract_json(content)
     if isinstance(data, list):
         items = data
@@ -99,17 +106,35 @@ def parse_frame_result(content: str, frame: Frame) -> list[RawHit]:
         raise ValueError("模型 JSON 格式无法识别")
 
     hits: list[RawHit] = []
-    seen: set[tuple[str, str]] = set()
     for item in items[:_MAX_ITEMS]:
         hit = _one(item, start_sec=frame.start_sec, end_sec=frame.end_sec, source="画面")
         if hit is None:
             continue
-        key = (hit.category, _norm(hit.text))
-        if key in seen:
+        if isinstance(item, dict):
+            box = normalize_box(
+                item.get("框") or item.get("box") or item.get("bbox"),
+                model=model,
+                image_size=image_size,
+                crop=frame.crop,
+            )
+            if box is not None:
+                x, y, width, height = box
+                hit.boxes = [{"t": round(frame.start_sec, 3), "x": x, "y": y, "w": width, "h": height}]
+        if _same_place(hits, hit):
             continue
-        seen.add(key)
         hits.append(hit)
     return hits
+
+
+def _same_place(hits: list[RawHit], hit: RawHit) -> bool:
+    """同类别、同原文里，没框或框重叠的才算同一处。两处不重叠的都留下。"""
+    text = _norm(hit.text)
+    for previous in hits:
+        if previous.category != hit.category or _norm(previous.text) != text:
+            continue
+        if not previous.boxes or not hit.boxes or iou(previous.boxes[0], hit.boxes[0]) >= 0.5:
+            return True
+    return False
 
 
 def parse_speech_result(
