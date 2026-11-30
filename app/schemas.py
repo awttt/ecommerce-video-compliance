@@ -30,6 +30,7 @@ class RawHit(BaseModel):
     reason: str
     note: str = ""
     source: str = "画面"
+    origin: str = "model"
     sentence_start: float | None = None
     sentence_end: float | None = None
     next_start: float | None = None
@@ -54,6 +55,7 @@ class Finding(BaseModel):
     sentence_start: float | None = None
     sentence_end: float | None = None
     next_start: float | None = None
+    origin: str = "model"
     boxes: list[dict] | None = Field(default=None, exclude=True)
 
     def export_dict(self) -> dict[str, str]:
@@ -207,6 +209,7 @@ class CutSpan(BaseModel):
     method_start: str = ""
     method_end: str = ""
     unit_text: str = Field(default="", max_length=400)
+    triggers: list[str] = Field(default_factory=list)
 
 
 class MaskPieceIn(BaseModel):

@@ -57,6 +57,7 @@ import {
   retryFailedFrames,
   retrySpeech,
   openDir,
+  saveRenderedVideo,
   planEdit,
   renderEdit,
   saveCuts,
@@ -70,8 +71,8 @@ import { LoginPage, RegisterPage } from "./AuthPages";
 import { mcpAgentPrompt, mcpEndpoint } from "./mcpPrompt";
 import { showTestMenu } from "./testMenu";
 import { CutTimeline } from "./CutTimeline";
+import { CutPlanPanel } from "./CutPlanPanel";
 import { MaskOverlay } from "./MaskOverlay";
-import { MaskPanel } from "./MaskPanel";
 import { newManualMask } from "./maskGeometry";
 import {
   directoryEntries,
@@ -88,6 +89,7 @@ import { FindingsTable, type FindingsTableHandle } from "./FindingsTable";
 import { findingKey } from "./findingsView";
 import { draftsFromPhrases, groupKey, phrasesFromDrafts, RULE_GROUPS } from "./ruleForm";
 import { diffCompanyRules } from "./ruleDiff";
+import { samePlan } from "./planDirty";
 import { CATEGORY_COLOR, TERMINAL, type CutSpan, type Finding, type Job, type Mask, type MaskStyle, type Settings, type Unlocated } from "./types";
 import { VideoPane, type PlayerControls } from "./VideoPane";
 
@@ -108,9 +110,9 @@ const MODEL_OPTIONS = [
   { value: "qwen3.8-flash", label: "Qwen 3.8 Flash" },
 ];
 
-/** 剪辑入口和 JSON 导出先不露出，功能代码保留。 */
+/** JSON 导出先不露出，功能代码保留。 */
 const SHOW_JSON_EXPORT = false;
-const SHOW_CUT_BUTTON = false;
+const SHOW_CUT_BUTTON = true;
 
 const ASR_ENGINE_OPTIONS = [
   { value: "16k_zh_en_2.0", label: "大模型 2.0（16k_zh_en_2.0）" },
@@ -139,11 +141,6 @@ function coversDuration(cuts: CutSpan[], duration: number | null): boolean {
     cursor = Math.max(cursor, cut.end_sec);
   }
   return duration - cursor < 0.12;
-}
-
-function sameCuts(left: CutSpan[], right: CutSpan[]): boolean {
-  if (left.length !== right.length) return false;
-  return left.every((cut, index) => cut.start_sec === right[index]?.start_sec && cut.end_sec === right[index]?.end_sec);
 }
 
 function previewMime(filename: string): string {
@@ -294,6 +291,7 @@ export function Shell() {
   const [editorOn, setEditorOn] = useState(false);
   const [cuts, setCuts] = useState<CutSpan[]>([]);
   const [masks, setMasks] = useState<Mask[]>([]);
+  const [savedMasks, setSavedMasks] = useState<Mask[]>([]);
   const [unlocated, setUnlocated] = useState<Unlocated[]>([]);
   const [selectedMask, setSelectedMask] = useState<string | null>(null);
   const [applyWhole, setApplyWhole] = useState(false);
@@ -306,7 +304,7 @@ export function Shell() {
   const [selectedCut, setSelectedCut] = useState<CutSpan | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [editAction, setEditAction] = useState<"plan" | "render" | "reset" | null>(null);
-  const [fileAction, setFileAction] = useState<"json" | "xlsx" | "batch-xlsx" | "dir" | null>(null);
+  const [fileAction, setFileAction] = useState<"json" | "xlsx" | "batch-xlsx" | "dir" | "video" | null>(null);
   const [cancellingJob, setCancellingJob] = useState(false);
   const [queuePaused, setQueuePaused] = useState(false);
   const [queueAction, setQueueAction] = useState<"pause" | "resume" | null>(null);
@@ -328,6 +326,7 @@ export function Shell() {
   const scrubRef = useRef(false);
   const editorOnRef = useRef(editorOn);
   const lastTime = useRef(0);
+  const currentTimeRef = useRef(0);
   const pendingSeek = useRef<number | null>(null);
   cutsRef.current = cuts;
   masksRef.current = masks;
@@ -608,6 +607,7 @@ export function Shell() {
     setSelectedCut(null);
     setSelectedMask(null);
     setMasks([]);
+    setSavedMasks([]);
     setUnlocated([]);
     setCurrentTime(0);
     lastTime.current = 0;
@@ -619,6 +619,7 @@ export function Shell() {
         .then((payload) => {
           if (seenJob.current !== id) return;
           setMasks(payload.masks);
+          setSavedMasks(payload.masks);
           setUnlocated(payload.unlocated);
         })
         .catch(() => undefined);
@@ -726,6 +727,7 @@ export function Shell() {
   const mediaMime =
     source === "output" || job?.preview_status === "ready" ? "video/mp4" : previewMime(job?.filename || "");
   const uploadReady = Boolean(settings?.account_logged_in);
+  const planDirty = !job?.edit_rendered || !samePlan(cuts, masks, job?.cuts ?? [], savedMasks);
 
   function commitPicked(next: PickedVideo[]) {
     pickedRef.current = next;
@@ -924,6 +926,7 @@ export function Shell() {
         .then((saved) => {
           if (maskSaveToken.current !== token) return;
           setMasks(saved.masks);
+          setSavedMasks(saved.masks);
           setUnlocated(saved.unlocated);
         })
         .catch((error: Error) => message.error(error.message));
@@ -935,6 +938,7 @@ export function Shell() {
     const previous = lastTime.current;
     lastTime.current = sec;
     if (editorOnRef.current) setCurrentTime(sec);
+    currentTimeRef.current = sec;
     if (sourceRef.current !== "media" || !isPlaying || scrubRef.current || !editorOnRef.current) return;
     if (sec < previous || sec - previous > 0.45) return;
     if (previewRef.current === "keep") {
@@ -953,6 +957,7 @@ export function Shell() {
   async function loadEditorExtras(id: string) {
     const payload = await getMasks(id);
     setMasks(payload.masks);
+    setSavedMasks(payload.masks);
     setUnlocated(payload.unlocated);
     const items = await listStickers();
     setStickers(items.map((item) => item.id));
@@ -979,6 +984,7 @@ export function Shell() {
       setJob(next);
       setCuts(next.cuts);
       setMasks(payload.masks);
+      setSavedMasks(payload.masks);
       setUnlocated(payload.unlocated);
       setStickers(items.map((item) => item.id));
       setEditorOn(true);
@@ -1000,6 +1006,7 @@ export function Shell() {
     try {
       await saveMasks(job.id, masksRef.current);
       if (saveToken.current !== token || maskSaveToken.current !== maskToken) return;
+      setSavedMasks(masksRef.current);
       const saved = await saveCuts(job.id, cutsRef.current);
       if (saveToken.current !== token) return;
       const next = await renderEdit(saved.id);
@@ -1015,7 +1022,7 @@ export function Shell() {
     }
   }
 
-  async function runFileAction(action: "json" | "xlsx" | "batch-xlsx" | "dir", task: () => Promise<void>) {
+  async function runFileAction(action: "json" | "xlsx" | "batch-xlsx" | "dir" | "video", task: () => Promise<void>) {
     if (fileAction !== null) return;
     setFileAction(action);
     try {
@@ -1385,6 +1392,17 @@ export function Shell() {
                             onChange={(next) => {
                               rememberMasks(masksRef.current.map((item) => (item.id === next.id ? next : item)));
                             }}
+                            onCreate={(rect) => {
+                              const base = newManualMask(
+                                currentTimeRef.current,
+                                job.duration_sec || 0,
+                                maskStyle,
+                                maskStyle === "sticker" ? maskSticker : null,
+                              );
+                              base.pieces = [{ ...base.pieces[0], ...rect }];
+                              rememberMasks([...masksRef.current, base]);
+                              setSelectedMask(base.id);
+                            }}
                           />
                         ) : null
                       }
@@ -1428,43 +1446,53 @@ export function Shell() {
                           if (previewRef.current === "segment") seekOriginal(cut.start_sec, true);
                         }}
                       />
-                      <MaskPanel
+                      <CutPlanPanel
+                        cuts={cuts}
                         masks={masks}
                         unlocated={unlocated}
-                        stickers={stickers}
                         duration={job.duration_sec}
-                        selectedId={selectedMask}
-                        style={maskStyle}
-                        sticker={maskSticker}
-                        applyWhole={applyWhole}
-                        onApplyWhole={setApplyWhole}
-                        onStyle={(style, sticker) => {
-                          setMaskStyle(style);
-                          setMaskSticker(sticker);
+                        margin={padding}
+                        onMargin={setPadding}
+                        onRemoveCut={(index) => rememberCuts(cutsRef.current.filter((_, i) => i !== index))}
+                        onSeek={(sec, play) => seekOriginal(sec, play)}
+                        maskProps={{
+                          masks,
+                          unlocated,
+                          stickers,
+                          duration: job.duration_sec,
+                          selectedId: selectedMask,
+                          style: maskStyle,
+                          sticker: maskSticker,
+                          applyWhole,
+                          onApplyWhole: setApplyWhole,
+                          onStyle: (style, sticker) => {
+                            setMaskStyle(style);
+                            setMaskSticker(sticker);
+                          },
+                          onSelect: (id) => {
+                            setSelectedMask(id);
+                            const start = masksRef.current.find((item) => item.id === id)?.pieces[0]?.start_sec;
+                            if (start != null) seekOriginal(start, false);
+                          },
+                          onChange: rememberMasks,
+                          onAddManual: () => {
+                            const created = newManualMask(
+                              currentTime,
+                              job.duration_sec || 0,
+                              maskStyle,
+                              maskStyle === "sticker" ? maskSticker : null,
+                            );
+                            rememberMasks([...masksRef.current, created]);
+                            setSelectedMask(created.id);
+                          },
+                          onUpload: async (file) => {
+                            const saved = await uploadSticker(file);
+                            setStickers((prev) => [saved.id, ...prev.filter((item) => item !== saved.id)]);
+                            setMaskSticker(saved.id);
+                            setMaskStyle("sticker");
+                          },
+                          onSeek: (sec) => seekOriginal(sec, false),
                         }}
-                        onSelect={(id) => {
-                          setSelectedMask(id);
-                          const start = masksRef.current.find((item) => item.id === id)?.pieces[0]?.start_sec;
-                          if (start != null) seekOriginal(start, false);
-                        }}
-                        onChange={rememberMasks}
-                        onAddManual={() => {
-                          const created = newManualMask(
-                            currentTime,
-                            job.duration_sec || 0,
-                            maskStyle,
-                            maskStyle === "sticker" ? maskSticker : null,
-                          );
-                          rememberMasks([...masksRef.current, created]);
-                          setSelectedMask(created.id);
-                        }}
-                        onUpload={async (file) => {
-                          const saved = await uploadSticker(file);
-                          setStickers((prev) => [saved.id, ...prev.filter((item) => item !== saved.id)]);
-                          setMaskSticker(saved.id);
-                          setMaskStyle("sticker");
-                        }}
-                        onSeek={(sec) => seekOriginal(sec, false)}
                       />
                       </>
                     ) : job.duration_sec ? (
@@ -1559,6 +1587,18 @@ export function Shell() {
                       >
                         打开导出目录
                       </Button>
+                      <Button
+                        icon={<DownloadOutlined />}
+                        loading={fileAction === "video"}
+                        disabled={!job.output_ready || fileAction !== null}
+                        onClick={() => void runFileAction("video", async () => {
+                          const result = await saveRenderedVideo(job.id);
+                          if (result.cancelled) return;
+                          message.success(result.filename ? `已保存成片：${result.filename}` : "成片已保存到所选文件夹");
+                        })}
+                      >
+                        下载成片
+                      </Button>
                       {SHOW_CUT_BUTTON ? (
                         <Button
                           icon={<ScissorOutlined />}
@@ -1569,16 +1609,15 @@ export function Shell() {
                           剪辑
                         </Button>
                       ) : null}
-                      <InputNumber min={0} max={0.5} step={0.05} value={padding} onChange={(value) => setPadding(Number(value) || 0)} addonAfter="遮挡余量" />
                       {editorOn ? (
                         <>
                           <Button
-                            type={job.edit_rendered && sameCuts(cuts, job.cuts ?? []) ? "default" : "primary"}
+                            type={planDirty ? "primary" : "default"}
                             loading={editAction === "render"}
                             disabled={editBusy || (cuts.length === 0 && !masks.some((item) => item.enabled))}
                             onClick={() => generateEdit()}
                           >
-                            {job.edit_rendered && sameCuts(cuts, job.cuts ?? []) ? "生成成片" : "生成成片（有未生成的修改）"}
+                            {planDirty ? "生成成片（有未生成的修改）" : "生成成片"}
                           </Button>
                           <Button
                             loading={editAction === "reset"}
@@ -1604,6 +1643,7 @@ export function Shell() {
                                     setJob(next);
                                     setCuts(next.cuts);
                                     setMasks(payload.masks);
+                                    setSavedMasks(payload.masks);
                                     setUnlocated(payload.unlocated);
                                     setEditorOn(true);
                                     setSource("media");

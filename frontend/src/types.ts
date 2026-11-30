@@ -11,6 +11,7 @@ export interface Finding {
   end_sec: number;
   sentence_start?: number | null;
   sentence_end?: number | null;
+  origin?: string;
 }
 
 export interface CutSpan {
@@ -19,6 +20,7 @@ export interface CutSpan {
   method_start?: string;
   method_end?: string;
   unit_text?: string;
+  triggers?: string[];
 }
 
 export interface MaskPiece {

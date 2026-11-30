@@ -22,11 +22,13 @@ export function MaskOverlay(props: {
   onSelect: (id: string | null) => void;
   onChange: (mask: Mask) => void;
   applyWhole: boolean;
+  onCreate?: (rect: { x: number; y: number; w: number; h: number }) => void;
 }): JSX.Element | null {
-  const { element, masks, currentTime, selectedId, editable, onSelect, onChange, applyWhole } = props;
+  const { element, masks, currentTime, selectedId, editable, onSelect, onChange, applyWhole, onCreate } = props;
   const [content, setContent] = useState<Rect | null>(null);
   const [stage, setStage] = useState({ left: 0, top: 0, width: 0, height: 0 });
   const [draft, setDraft] = useState<Mask | null>(null);
+  const [draw, setDraw] = useState<{ startX: number; startY: number; x: number; y: number } | null>(null);
   const dragRef = useRef<{
     mask: Mask;
     index: number;
@@ -116,9 +118,72 @@ export function MaskOverlay(props: {
     if (next) onChange(next);
   }
 
+  function drawPoint(event: ReactPointerEvent<HTMLElement>): { x: number; y: number } {
+    const box = event.currentTarget.getBoundingClientRect();
+    const x = (event.clientX - box.left - frame.left) / frame.width;
+    const y = (event.clientY - box.top - frame.top) / frame.height;
+    return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
+  }
+
+  function onDrawDown(event: ReactPointerEvent<HTMLElement>) {
+    if (!onCreate) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const point = drawPoint(event);
+    setDraw({ startX: point.x, startY: point.y, x: point.x, y: point.y });
+  }
+
+  function onDrawMove(event: ReactPointerEvent<HTMLElement>) {
+    if (!draw) return;
+    const point = drawPoint(event);
+    setDraw({ ...draw, x: point.x, y: point.y });
+  }
+
+  function onDrawUp(event: ReactPointerEvent<HTMLElement>) {
+    if (!draw) return;
+    const point = drawPoint(event);
+    const x = Math.min(draw.startX, point.x);
+    const y = Math.min(draw.startY, point.y);
+    const w = Math.abs(point.x - draw.startX);
+    const h = Math.abs(point.y - draw.startY);
+    setDraw(null);
+    if (!onCreate || w < 0.02 || h < 0.02) return;
+    onCreate({ x, y, w, h });
+  }
+
+  const preview = draw
+    ? (() => {
+        const x = Math.min(draw.startX, draw.x);
+        const y = Math.min(draw.startY, draw.y);
+        const w = Math.abs(draw.x - draw.startX);
+        const h = Math.abs(draw.y - draw.startY);
+        return {
+          left: frame.left + x * frame.width,
+          top: frame.top + y * frame.height,
+          width: w * frame.width,
+          height: h * frame.height,
+        };
+      })()
+    : null;
+
   return (
     <div className="mask-overlay">
       <div className="mask-stage" style={{ left: stage.left, top: stage.top, width: stage.width, height: stage.height }}>
+        {editable ? (
+          <div
+            className="mask-draw"
+            onPointerDown={onDrawDown}
+            onPointerMove={onDrawMove}
+            onPointerUp={onDrawUp}
+            onPointerCancel={() => setDraw(null)}
+          />
+        ) : null}
+        {preview ? (
+          <div
+            className="mask-box is-draft"
+            style={{ ...preview, pointerEvents: "none" }}
+          />
+        ) : null}
         {shown.map(([mask, index]) => {
           const rect = pieceToRect(mask.pieces[index], frame);
           const selected = mask.id === selectedId;
@@ -130,10 +195,15 @@ export function MaskOverlay(props: {
                 ? "#ebebeb"
                 : "#808080"
             : undefined;
+          const dragging = Boolean(
+            draft && dragRef.current && dragRef.current.mask.id === mask.id && dragRef.current.index === index,
+          );
+          const active = dragging && draft ? draft.pieces[index] : mask.pieces[index];
           return (
             <div
               key={`${mask.id}-${index}`}
-              className={`mask-box is-${mask.style}${mask.method === "model_only" ? " is-model-only" : ""}${selected ? " is-selected" : ""}`}
+              className={`mask-box is-${mask.style}${mask.method === "model_only" ? " is-model-only" : ""}${selected ? " is-selected" : ""}${editable ? "" : " is-locked"}`}
+              title={editable ? undefined : "播放中不能拖动，暂停后可调整"}
               style={{
                 left: rect.left,
                 top: rect.top,
@@ -146,6 +216,11 @@ export function MaskOverlay(props: {
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
             >
+              {dragging && active ? (
+                <span className="mask-readout">
+                  {`x ${Math.round(active.x * 100)}% · y ${Math.round(active.y * 100)}% · 宽 ${Math.round(active.w * 100)}% · 高 ${Math.round(active.h * 100)}%`}
+                </span>
+              ) : null}
               {selected
                 ? HANDLES.map((handle) => (
                     <i

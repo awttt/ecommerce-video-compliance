@@ -96,6 +96,7 @@ def _phrase_hits(
                 reason=f"命中自定义规则「{phrase.text}」",
                 note="",
                 source="口播",
+                origin="rule",
                 sentence_start=sentence.start_sec,
                 sentence_end=sentence.end_sec,
                 next_start=next_start,

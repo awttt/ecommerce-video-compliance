@@ -561,6 +561,9 @@ def test_feature_routes_require_login():
         opened = client.post("/api/system/open-dir", json={"target": "exports"})
         assert opened.status_code == 401
         assert opened.json()["detail"] == "请先登录"
+        saved = client.post("/api/jobs/" + "a" * 32 + "/output/save")
+        assert saved.status_code == 401
+        assert saved.json()["detail"] == "请先登录"
         assert client.get("/api/queue").status_code == 401
         assert client.post("/api/queue/pause").status_code == 401
         assert client.post("/api/queue/resume").status_code == 401

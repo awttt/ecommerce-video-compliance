@@ -141,6 +141,45 @@ def test_units_attach_trailing_punctuation():
     assert units[0].text == "好的。」"
 
 
+def test_long_run_on_sentence_is_split_at_commas():
+    text = "老公，你赶紧打开抖音被子固定器双十一送福利，个位数到手一大盒，多少个位数到手一大盒被子固定器上次我就没抢到，领导说双十一名额有限，晚了可就没有了。"
+    units = build_units([make_sentence(text, 0)])
+    assert len(units) >= 2
+    assert "".join(unit.text for unit in units) == text
+    for unit in units[:-1]:
+        assert unit.text.endswith("，")
+    for unit in units:
+        assert unit.end_sec > unit.start_sec
+    assert [unit.index for unit in units] == list(range(len(units)))
+    assert units[0].prev_end is None
+    assert units[-1].next_start is None
+    for before, after in zip(units, units[1:]):
+        assert after.prev_end == pytest.approx(before.end_sec)
+        assert before.next_start == pytest.approx(after.start_sec)
+    assert units[0].start_sec == pytest.approx(0.0)
+    assert units[-1].terminal is True
+
+
+def test_short_sentence_is_not_split():
+    units = build_units([make_sentence("家人们，今天到手价九十。", 0, per_char=0.5)])
+    assert len(units) == 1
+    assert units[0].end_sec - units[0].start_sec == pytest.approx(5.0)
+
+
+def test_long_unit_without_words_is_not_split():
+    sentence = SpeechSentence("老公，你赶紧打开抖音被子固定器双十一送福利，个位数到手一大盒。", 0.0, 12.0, words=[])
+    units = build_units([sentence])
+    assert len(units) == 1
+    assert units[0].start_sec == pytest.approx(0.0)
+    assert units[0].end_sec == pytest.approx(12.0)
+
+
+def test_long_unit_without_commas_is_not_split():
+    units = build_units([make_sentence("好" * 61, 0, per_char=0.2)])
+    assert len(units) == 1
+    assert units[0].end_sec - units[0].start_sec == pytest.approx(12.2)
+
+
 def test_units_for_finding_picks_the_overlapping_sentence():
     units = build_units([make_sentence("今天特价。九十九元一件！", 0)])
     found = units_for_finding(_finding(text="九十九元", start_sec=1.0, end_sec=1.4), units)

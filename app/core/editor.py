@@ -10,7 +10,7 @@ import asyncio
 import logging
 import statistics
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.core.ffmpeg import (
@@ -38,6 +38,8 @@ class EditorError(RuntimeError):
 
 _MIN_CUT = 0.05
 _MAX_CUTS = 200
+UNIT_MERGE_GAP = 0.15
+_MAX_TRIGGERS = 5
 
 
 @dataclass
@@ -47,6 +49,7 @@ class PlannedCut:
     method_start: str
     method_end: str
     unit_text: str
+    triggers: list[str] = field(default_factory=list)
 
 
 def merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -113,6 +116,32 @@ def cuttable_findings(findings: list[Finding]) -> list[Finding]:
     return [item for item in findings if not is_manual_review(item.category)]
 
 
+def _merge_triggers(first: list[str], second: list[str]) -> list[str]:
+    """合并触发命中原文，去重按出现顺序，最多 5 条。"""
+    texts: list[str] = []
+    for text in [*first, *second]:
+        if not text or text in texts:
+            continue
+        texts.append(text)
+        if len(texts) >= _MAX_TRIGGERS:
+            break
+    return texts
+
+
+def _group_triggers(group: list[SpeechUnit], speech: list[Finding]) -> list[str]:
+    """该组时间区间内的模型命中原文，去重按时间顺序，最多 5 条。"""
+    start, end = group[0].start_sec, group[-1].end_sec
+    inside = sorted(
+        (
+            item
+            for item in speech
+            if item.start_sec >= start - 1e-3 and item.end_sec <= end + 1e-3
+        ),
+        key=lambda item: item.start_sec,
+    )
+    return _merge_triggers([item.text for item in inside], [])
+
+
 def plan_speech_cuts(
     duration: float,
     findings: list[Finding],
@@ -120,8 +149,12 @@ def plan_speech_cuts(
     envelope: Envelope | None,
     frame_times: list[float],
 ) -> list[PlannedCut]:
-    """口播命中删掉所在的整句。画面命中不产生删除段。"""
-    speech = [item for item in cuttable_findings(findings) if item.source == "口播"]
+    """口播命中删掉所在的整句。画面命中不产生删除段。词表命中只标记，不剪。"""
+    speech = [
+        item
+        for item in cuttable_findings(findings)
+        if item.source == "口播" and item.origin != "rule"
+    ]
     chosen: dict[int, SpeechUnit] = {}
     extra: list[SpeechUnit] = []
     for finding in speech:
@@ -135,7 +168,10 @@ def plan_speech_cuts(
     current: list[SpeechUnit] = []
     for index in sorted(chosen):
         unit = chosen[index]
-        if current and unit.index != current[-1].index + 1:
+        if current and (
+            unit.index != current[-1].index + 1
+            or unit.start_sec - current[-1].end_sec > UNIT_MERGE_GAP
+        ):
             groups.append(current)
             current = []
         current.append(unit)
@@ -162,6 +198,7 @@ def plan_speech_cuts(
                 method_start=method_start,
                 method_end=method_end,
                 unit_text="".join(unit.text for unit in group)[:200],
+                triggers=_group_triggers(group, speech),
             )
         )
     planned.sort(key=lambda item: item.start_sec)
@@ -175,6 +212,7 @@ def plan_speech_cuts(
                 method_start=previous.method_start,
                 method_end=item.method_end,
                 unit_text=previous.unit_text + item.unit_text,
+                triggers=_merge_triggers(previous.triggers, item.triggers),
             )
             continue
         merged.append(item)
@@ -185,6 +223,7 @@ def plan_speech_cuts(
             method_start=item.method_start,
             method_end=item.method_end,
             unit_text=item.unit_text,
+            triggers=item.triggers,
         )
         for item in merged
     ]

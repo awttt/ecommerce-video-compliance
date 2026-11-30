@@ -165,6 +165,7 @@ class Database:
         await self._add_column("findings", "sentence_start", "REAL")
         await self._add_column("findings", "sentence_end", "REAL")
         await self._add_column("findings", "next_start", "REAL")
+        await self._add_column("findings", "origin", "TEXT NOT NULL DEFAULT 'model'")
         await self._add_column("jobs", "edit_plan", "TEXT")
         await self._add_column("jobs", "started_at", "TEXT")
         await self._add_column("jobs", "paused_total_sec", "REAL NOT NULL DEFAULT 0")
@@ -287,6 +288,7 @@ class Database:
                 item.sentence_start,
                 item.sentence_end,
                 item.next_start,
+                item.origin,
                 json.dumps(item.boxes, ensure_ascii=False) if item.boxes else None,
             )
             for item in findings
@@ -299,8 +301,8 @@ class Database:
                     INSERT INTO findings (
                         job_id, time_range, start_sec, end_sec, category, source, text,
                         position, confidence, reason, note, sentence_start, sentence_end, next_start,
-                        boxes_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        origin, boxes_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
@@ -344,6 +346,7 @@ class Database:
                 sentence_start=_optional_float(row, "sentence_start"),
                 sentence_end=_optional_float(row, "sentence_end"),
                 next_start=_optional_float(row, "next_start"),
+                origin=row["origin"] if "origin" in row.keys() else "model",
                 boxes=_boxes(row),
             )
             for row in rows

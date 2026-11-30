@@ -236,6 +236,10 @@ export function renderEdit(id: string): Promise<Job> {
   return request<Job>(`/api/jobs/${id}/cut/render`, { method: "POST" });
 }
 
+export function saveRenderedVideo(id: string): Promise<{ ok: boolean; cancelled: boolean; filename: string; message: string }> {
+  return request(`/api/jobs/${id}/output/save`, { method: "POST" });
+}
+
 export function openDir(target: "exports" | "data"): Promise<{ path: string }> {
   return request<{ path: string }>("/api/system/open-dir", {
     method: "POST",

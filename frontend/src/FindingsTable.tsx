@@ -48,8 +48,25 @@ const columns: ColumnsType<Finding> = [
   {
     title: "来源",
     dataIndex: "来源",
-    width: 80,
-    render: (value: string) => <span className={`pill ${value === "口播" ? "pill--speech" : "pill--neutral"}`}>{value || "画面"}</span>,
+    width: 120,
+    render: (_value: string, record: Finding) => {
+      const source = record.来源;
+      const speech = source === "口播";
+      return (
+        <>
+          <span className={`pill ${speech ? "pill--speech" : "pill--neutral"}`}>{source || "画面"}</span>
+          {speech ? (
+            record.origin === "rule" ? (
+              <span className="plan-badge plan-badge--mark">仅标记</span>
+            ) : (
+              <span className="plan-badge plan-badge--cut">会删整句</span>
+            )
+          ) : (
+            <span className="plan-badge plan-badge--mask">会遮挡</span>
+          )}
+        </>
+      );
+    },
   },
   { title: "原文", dataIndex: "原文", width: 160 },
   { title: "位置", dataIndex: "位置", width: 180 },

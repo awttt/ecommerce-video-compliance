@@ -16,6 +16,9 @@ TERMINALS = frozenset("。！？!?；;…")
 CLOSERS = frozenset("”’」』）)】]\"'")
 MERGE_GAP = 0.6
 MAX_UNIT_SEC = 20.0
+LONG_UNIT_SEC = 10.0
+LONG_UNIT_CHARS = 30
+CLAUSE_MARKS = frozenset("，、：")
 _MARK = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()【】\[\]…·「」『』《》]")
 
 
@@ -133,6 +136,57 @@ def _join(head: SpeechUnit, tail: SpeechUnit) -> SpeechUnit:
     )
 
 
+def _split_long(unit: SpeechUnit) -> list[SpeechUnit]:
+    """一口气念太久、又只有逗号的长单元，在逗号处再切细。"""
+    if not unit.words:
+        return [unit]
+    if unit.end_sec - unit.start_sec <= LONG_UNIT_SEC and len(_MARK.sub("", unit.text)) <= LONG_UNIT_CHARS:
+        return [unit]
+    text = unit.text
+    owners = _owners(
+        SpeechSentence(text=text, start_sec=unit.start_sec, end_sec=unit.end_sec, words=list(unit.words))
+    )
+    if owners is None:
+        return [unit]
+    cuts: list[int] = []
+    spoken = False
+    for index, char in enumerate(text):
+        if char in CLAUSE_MARKS:
+            if spoken:
+                cuts.append(index + 1)
+            continue
+        if not _is_mark(char) and owners[index] is not None:
+            spoken = True
+    if not cuts:
+        return [unit]
+    spans: list[tuple[int, int]] = []
+    begin = 0
+    for stop in cuts:
+        spans.append((begin, stop))
+        begin = stop
+    if begin < len(text):
+        spans.append((begin, len(text)))
+    pieces: list[SpeechUnit] = []
+    for begin, stop in spans:
+        indexes = [owners[k] for k in range(begin, stop) if not _is_mark(text[k]) and owners[k] is not None]
+        if not indexes:
+            continue
+        words = unit.words[indexes[0] : indexes[-1] + 1]
+        pieces.append(
+            SpeechUnit(
+                text=text[begin:stop].strip(),
+                start_sec=words[0].start_sec,
+                end_sec=words[-1].end_sec,
+                words=list(words),
+                terminal=False,
+            )
+        )
+    if len(pieces) <= 1:
+        return [unit]
+    pieces[-1].terminal = unit.terminal
+    return pieces
+
+
 def build_units(sentences: list[SpeechSentence]) -> list[SpeechUnit]:
     ordered = sorted((item for item in sentences if item.text.strip()), key=lambda item: (item.start_sec, item.end_sec))
     units: list[SpeechUnit] = []
@@ -146,6 +200,7 @@ def build_units(sentences: list[SpeechSentence]) -> list[SpeechUnit]:
                 units[-1] = _join(prev, head)
                 pieces = pieces[1:]
         units.extend(pieces)
+    units = [piece for unit in units for piece in _split_long(unit)]
     for index, unit in enumerate(units):
         unit.index = index
         unit.prev_end = units[index - 1].end_sec if index > 0 else None

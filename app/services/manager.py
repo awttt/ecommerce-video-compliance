@@ -203,6 +203,7 @@ def _load_edit_plan(raw) -> dict | None:
                 "method_start": _plan_text(item, "method_start"),
                 "method_end": _plan_text(item, "method_end"),
                 "unit_text": _plan_text(item, "unit_text"),
+                "triggers": _plan_triggers(item),
             }
         )
     try:
@@ -233,12 +234,20 @@ def _plan_text(item: dict, key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _plan_triggers(item: dict) -> list[str]:
+    value = item.get("triggers")
+    if not isinstance(value, list):
+        return []
+    return [entry for entry in value if isinstance(entry, str)][:5]
+
+
 def _cut_dict(
     start: float,
     end: float,
     method_start: str = "manual",
     method_end: str = "manual",
     unit_text: str = "",
+    triggers: list[str] | None = None,
 ) -> dict:
     return {
         "start_sec": start,
@@ -246,6 +255,7 @@ def _cut_dict(
         "method_start": method_start,
         "method_end": method_end,
         "unit_text": unit_text,
+        "triggers": list(triggers or []),
     }
 
 
@@ -272,6 +282,7 @@ def _cuts_keeping_methods(cuts: list[tuple[float, float]], previous: list[dict])
                 _plan_text(match, "method_start"),
                 _plan_text(match, "method_end"),
                 _plan_text(match, "unit_text"),
+                _plan_triggers(match),
             )
         )
     return saved
@@ -507,6 +518,7 @@ class JobState:
                     method_start=_plan_text(item, "method_start"),
                     method_end=_plan_text(item, "method_end"),
                     unit_text=_plan_text(item, "unit_text"),
+                    triggers=item.get("triggers") or [],
                 )
                 for item in _plan_cuts(self.edit_plan)
             ],
@@ -2064,9 +2076,17 @@ class JobManager:
         has_speech = any(item.source == "口播" for item in usable)
         envelope = await load_envelope(source) if (has_speech and probe.has_audio) else None
         planned = plan_speech_cuts(duration, usable, units, envelope, frame_times)
+        rule_speech = [item for item in usable if item.source == "口播" and item.origin == "rule"]
         await self.ensure_strip(job_id, source)
         cuts = [
-            _cut_dict(item.start_sec, item.end_sec, item.method_start, item.method_end, item.unit_text)
+            _cut_dict(
+                item.start_sec,
+                item.end_sec,
+                item.method_start,
+                item.method_end,
+                item.unit_text,
+                item.triggers,
+            )
             for item in planned
         ]
         margin = min(max(padding_sec, 0.0), 0.5)
@@ -2116,8 +2136,15 @@ class JobManager:
             state.message = "删除段盖住了整段视频。选中一段后，用起点、终点或 0.1 秒按钮把边缘往里收，留下要保留的画面。"
         elif planned or masks:
             state.message = f"已生成剪辑方案：删除 {len(cuts)} 段，遮挡 {len(masks)} 处"
+            if rule_speech:
+                state.message += f"，另有 {len(rule_speech)} 条词表命中仅标记、不剪"
             if unlocated:
                 state.message += f"，{len(unlocated)} 处画面命中没有位置，需要手动框选"
+        elif rule_speech:
+            state.message = (
+                f"没有需要剪的口播命中：{len(rule_speech)} 条词表命中仅标记。"
+                "可以在时间轴上手动添加删除段。"
+            )
         else:
             state.message = "没有口播命中，画面命中也没有位置。可以在时间轴上手动添加删除段，或在画面上手动框选遮挡。"
         state.touch()
@@ -2991,6 +3018,7 @@ def finding_as_hit(item: Finding) -> RawHit:
         sentence_start=item.sentence_start,
         sentence_end=item.sentence_end,
         next_start=item.next_start,
+        origin=item.origin,
     )
 
 

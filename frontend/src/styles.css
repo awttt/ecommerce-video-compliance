@@ -293,7 +293,7 @@ body {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  min-height: 112px;
+  min-height: 380px;
 }
 
 .preview-stage .video-shell,
@@ -303,9 +303,13 @@ body {
   min-height: 112px;
 }
 
+.preview-stage .video-shell {
+  min-height: 380px;
+}
+
 .workspace-preview .video-shell .video-js {
   height: 100%;
-  min-height: 112px;
+  min-height: 380px;
 }
 
 .workspace-results .findings-empty {
@@ -1234,6 +1238,14 @@ body {
     height: 220px;
   }
 
+  .preview-stage,
+  .preview-stage .video-shell,
+  .video-wrap,
+  .video-wrap > .video-shell,
+  .workspace-preview .video-shell .video-js {
+    min-height: 220px;
+  }
+
   .workspace-top {
     flex-direction: column;
   }
@@ -1309,8 +1321,14 @@ body {
 .video-wrap {
   position: relative;
   flex: 1 1 auto;
-  min-height: 112px;
+  min-height: 380px;
   display: flex;
+}
+
+.video-wrap > .video-shell {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 380px;
 }
 
 .mask-overlay {
@@ -1427,4 +1445,50 @@ body {
   font-size: 13px;
 }
 
+.plan-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  border: 1px solid currentColor;
+  vertical-align: middle;
+}
+
+.plan-badge--cut { color: var(--danger); }
+.plan-badge--mark { color: var(--ink-2); }
+.plan-badge--mask { color: var(--brand); }
+
+.cut-plan {
+  margin-top: 12px;
+}
+
+.cut-plan-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 13px;
+}
+
+.cut-plan-row .cut-plan-text {
+  flex: 1;
+  min-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cut-plan-row .cut-plan-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 /* 充值页相关规则统一维护在上方「充值」段落 */
+
+.mask-draw { position: absolute; inset: 0; cursor: crosshair; pointer-events: auto; }
+.mask-box.is-draft { border-style: dashed; background: rgba(22, 119, 255, 0.12); }
+.mask-box.is-locked { cursor: pointer; }
+.mask-readout { position: absolute; left: 4px; top: 2px; padding: 0 4px; border-radius: 4px; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; white-space: nowrap; pointer-events: none; }

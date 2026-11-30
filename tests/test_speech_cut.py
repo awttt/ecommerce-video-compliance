@@ -161,6 +161,98 @@ def test_manual_seconds_snap_to_the_nearest_frame():
     assert snap_seconds(3.0, frames, 3.0) == pytest.approx(3.0)
 
 
+def test_rule_hits_do_not_cut():
+    units = _three()
+    start, end = _quote_bounds(units[1], "九十九元")
+    planned = plan_speech_cuts(
+        10,
+        [_oral(origin="rule", start_sec=start, end_sec=end)],
+        units,
+        None,
+        [],
+    )
+    assert planned == []
+
+
+def test_rule_hits_are_ignored_when_a_model_hit_shares_the_sentence():
+    units = _three()
+    model_start, model_end = _quote_bounds(units[1], "九十九")
+    rule_start, rule_end = _quote_bounds(units[1], "元")
+    planned = plan_speech_cuts(
+        10,
+        [
+            _oral(text="九十九", start_sec=model_start, end_sec=model_end),
+            _oral(text="元", origin="rule", start_sec=rule_start, end_sec=rule_end),
+        ],
+        units,
+        None,
+        [],
+    )
+    assert len(planned) == 1
+    assert planned[0].triggers == ["九十九"]
+
+
+def test_sentences_one_second_apart_are_separate_cuts():
+    # 无 envelope 时相邻句的删除段会在两句间隔的中点相接，并被重叠合并吃掉。
+    # 真正会留下两段的是命中之间还隔着没有命中的句子。
+    units = _three()
+    first_start, first_end = _quote_bounds(units[0], "欢迎")
+    second_start, second_end = _quote_bounds(units[2], "点个关注")
+    planned = plan_speech_cuts(
+        10,
+        [
+            _oral(text="欢迎", start_sec=first_start, end_sec=first_end),
+            _oral(text="点个关注", start_sec=second_start, end_sec=second_end),
+        ],
+        units,
+        None,
+        [],
+    )
+    assert len(planned) == 2
+    assert planned[1].start_sec > planned[0].end_sec
+
+
+def test_touching_sentences_merge_into_one_cut():
+    units = build_units(
+        [
+            make_sentence("大家好欢迎来到直播间。", 0),
+            make_sentence("今天到手价九十九元。", 2.05),
+        ]
+    )
+    assert units[1].start_sec - units[0].end_sec == pytest.approx(0.05)
+    first_start, first_end = _quote_bounds(units[0], "欢迎")
+    second_start, second_end = _quote_bounds(units[1], "九十九元")
+    planned = plan_speech_cuts(
+        10,
+        [
+            _oral(text="欢迎", start_sec=first_start, end_sec=first_end),
+            _oral(text="九十九元", start_sec=second_start, end_sec=second_end),
+        ],
+        units,
+        None,
+        [],
+    )
+    assert len(planned) == 1
+
+
+def test_triggers_list_the_model_hits():
+    units = _three()
+    price_start, price_end = _quote_bounds(units[1], "九十九")
+    tail_start, tail_end = _quote_bounds(units[1], "元")
+    planned = plan_speech_cuts(
+        10,
+        [
+            _oral(text="九十九", start_sec=price_start, end_sec=price_end),
+            _oral(text="元", start_sec=tail_start, end_sec=tail_end),
+        ],
+        units,
+        None,
+        [],
+    )
+    assert len(planned) == 1
+    assert planned[0].triggers == ["九十九", "元"]
+
+
 def _sentences_for(bounds: list[tuple[float, float]], counts: list[int]) -> list[SpeechSentence]:
     sentences: list[SpeechSentence] = []
     for (start, _end), count in zip(bounds, counts):

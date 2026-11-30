@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-# 与 pywebview.SAVE_DIALOG 相同。测试不导入 webview，所以把数值写在这里。
+# 与 pywebview.FileDialog 相同。测试不导入 webview，所以把数值写在这里。
 SAVE_DIALOG = 30
+FOLDER_DIALOG = 20
 
 
 class DesktopApi:
@@ -23,6 +24,18 @@ class DesktopApi:
             )
 
         return save_generated_image(url, filename, choose_path=choose)
+
+
+def choose_download_folder() -> object:
+    """打开系统的选择文件夹窗口。用户取消时返回空。"""
+    window = _save_window()
+    return window.create_file_dialog(
+        FOLDER_DIALOG,
+        directory="",
+        allow_multiple=False,
+        save_filename="",
+        file_types=(),
+    )
 
 
 def _save_window():

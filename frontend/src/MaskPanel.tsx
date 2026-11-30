@@ -1,5 +1,5 @@
 import { DeleteOutlined } from "@ant-design/icons";
-import { Alert, App as AntApp, Button, InputNumber, Select, Switch, Tag, Upload } from "antd";
+import { Alert, App as AntApp, Button, InputNumber, Modal, Select, Switch, Tag, Upload } from "antd";
 
 import { stickerUrl } from "./api";
 import type { Mask, MaskStyle, Unlocated } from "./types";
@@ -107,8 +107,21 @@ export function MaskPanel(props: {
           value={style}
           style={{ width: 96 }}
           options={STYLES}
-          onChange={(value: MaskStyle) => paintAll(value, value === "sticker" ? stickerValue : sticker)}
+          onChange={(value: MaskStyle) => onStyle(value, value === "sticker" ? stickerValue : sticker)}
         />
+        <Button
+          size="small"
+          onClick={() => {
+            Modal.confirm({
+              title: "把所有遮挡都改成这个样式？",
+              okText: "全部改",
+              cancelText: "取消",
+              onOk: () => paintAll(style, style === "sticker" ? stickerValue : sticker),
+            });
+          }}
+        >
+          应用到全部
+        </Button>
         {style === "sticker" ? (
           <Select
             size="small"

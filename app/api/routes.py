@@ -18,7 +18,9 @@ from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app import __version__
+from app.core.desktop_save import choose_download_folder
 from app.core.editor import EditorError
+from app.core.output_save import rendered_output_file, save_rendered_video
 from app.core.updates import UpdateError, get_updates
 from app.core.ffmpeg import FFmpegError, ffmpeg_available, resolve_bin
 from app.core.relay import RelayError
@@ -577,6 +579,30 @@ async def job_output(job_id: str) -> FileResponse:
     if not path.is_file():
         raise HTTPException(status_code=404, detail="剪辑文件不存在")
     return FileResponse(path, media_type="video/mp4", filename=path.name, content_disposition_type="inline")
+
+
+@router.post("/jobs/{job_id}/output/save", dependencies=[Depends(require_login)])
+async def save_job_output(job_id: str) -> dict:
+    _check_id(job_id)
+    try:
+        state = await get_manager().get(job_id)
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail="任务不存在") from exc
+    source = rendered_output_file(state.id, state.output_path, video_dir(state.id))
+    if source is None:
+        raise HTTPException(status_code=404, detail="还没有成片")
+    result = await asyncio.to_thread(
+        save_rendered_video,
+        source,
+        state.filename,
+        choose_folder=choose_download_folder,
+        blocked_roots=(data_dir(),),
+    )
+    if result["cancelled"]:
+        return result
+    if not result["ok"]:
+        raise HTTPException(status_code=400, detail=result["message"] or "成片没有保存")
+    return result
 
 
 @router.get("/jobs/{job_id}/export", dependencies=[Depends(require_login)])

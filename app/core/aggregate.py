@@ -165,6 +165,7 @@ def refold_findings(findings: list[Finding], sample_fps: float | None = None) ->
             reason=item.reason,
             note=item.note,
             source=item.source,
+            origin=item.origin,
             sentence_start=item.sentence_start,
             sentence_end=item.sentence_end,
             next_start=item.next_start,
@@ -190,6 +191,7 @@ def _choose_text(items: list[RawHit]) -> str:
 
 
 def _merge(items: list[RawHit]) -> Finding:
+    origin = "model" if any(item.origin == "model" for item in items) else "rule"
     if is_manual_review(items[0].category):
         item = items[0]
         start = item.start_sec
@@ -205,6 +207,7 @@ def _merge(items: list[RawHit]) -> Finding:
             note=item.note or MANUAL_REVIEW_NOTE,
             start_sec=round(start, 3),
             end_sec=round(end, 3),
+            origin=origin,
         )
     start = min(item.start_sec for item in items)
     end = max(item.end_sec for item in items)
@@ -234,6 +237,7 @@ def _merge(items: list[RawHit]) -> Finding:
         sentence_end=_optional_max(item.sentence_end for item in items),
         next_start=_next_after(items, end),
         boxes=_collected_boxes(items),
+        origin=origin,
     )
 
 
