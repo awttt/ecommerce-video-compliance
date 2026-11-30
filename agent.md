@@ -1,6 +1,6 @@
 # 给 Agent 的项目说明
 
-本地电商视频合规检测。用户上传视频后，程序抽帧并用选中的画面模型看画面，同时用腾讯云录音文件识别看口播，标出价格、规格、品牌、口播夸大宣传和时间区间，可导出，也可把命中片段剪掉后重新拼接。只跑在本机，不部署云端。界面、提示词和导出字段用中文；代码标识符用英文。
+本地电商视频合规检测。用户上传视频后，程序抽帧并用选中的画面模型看画面，同时用腾讯云录音文件识别看口播，标出价格、规格、品牌、口播夸大宣传和时间区间，可导出。口播命中按整句剪掉后重新拼接，画面命中只打码遮挡。只跑在本机，不部署云端。界面、提示词和导出字段用中文；代码标识符用英文。
 
 先读本文件，再按下面的地图改代码。用户向的说明在 `README.md`。不要另起一个项目。
 
@@ -34,7 +34,8 @@
 | 抽帧、画面进度 | `app/core/pipeline.py`，`app/core/ffmpeg.py` |
 | 底在动时的单帧贴字 | `app/core/motion.py`。没装 numpy / opencv 时跳过，只用 `app/core/flash.py` 的亮度比较 |
 | 相邻命中收成一条 | `app/core/aggregate.py`。合并键是类别 + 来源 + 原文。画面价格会把同一处的不同读法收成一档，例如「5.55元」和「5.55元3把」。画面间隙不超过 `PICTURE_GAP`（2 秒）就接上；口播间隙超过 `MERGE_EPSILON`（0.08 秒）就断开 |
-| 自动剪辑 | `app/core/editor.py` 的 `plan_cuts`，调用在 `manager.cut` |
+| 自动剪辑 | `app/core/editor.py` 的 `plan_speech_cuts`；句子单元 `app/core/sentences.py`；音频切点 `app/core/speech_bounds.py`；调用在 `manager.plan_edit` |
+| 画面遮挡 | 坐标 `app/core/bbox.py`，轨迹 `app/core/mask_track.py`，滤镜 `app/core/mask_render.py`，界面 `frontend/src/MaskOverlay.tsx`、`MaskPanel.tsx` |
 | 任务队列、设置、取消、导出 | `app/services/manager.py` |
 | HTTP 接口 | `app/api/routes.py`。字段定义在 `app/schemas.py` |
 | 历史和迁移 | `app/db.py`。加列走 `_ensure_columns`，不要靠删库 |
@@ -50,9 +51,9 @@
 2. 同一时间只跑一个任务。其余保持 `queued`，最多 20 个。`EVC_INLINE_JOBS=1` 时在请求里同步跑完，测试靠这个。
 3. 画面：FFmpeg 按 FPS（0.5–2）抽 JPEG，边抽边发给当前选中的画面模型。同时扫完全部源帧：底不动时用小块亮度找一两帧的贴字；底在动时用光流把前后帧对齐到当前帧，再找只在这一帧里的笔画。两路都由设置里的「闪帧检测」控制，默认关闭，创建任务时抄进该任务的 options。关掉就不扫全部源帧。打开后两路一起送去识别，按源帧号去重，最多 40 帧，其中运动这一路最多 10 帧，送出前把笔画峰值周围一块放大，淡字才读得见；放大失败就用整帧。没装 numpy / opencv 时打开开关也只有亮度这一路。口播：抽出 16 kHz 单声道，用临时凭证走腾讯云「录音文件识别」（`CreateRecTask` / `DescribeTaskStatus`，SourceType 1）。未登录、凭证失败或本机没有调试密钥时跳过口播，任务仍然成功，`asr_error` 写明已跳过。
 4. 两边并行。总进度大约是画面 70% + 口播 30%，完成前不超过 99。画面先结束时提示「画面已完成，正在等待口播结果」。
-5. `aggregate()` 收成 `Finding`。口播命中额外带 `sentence_start`、`sentence_end`、`next_start`，只给剪辑用，不进导出。
+5. `aggregate()` 收成 `Finding`。口播命中额外带 `sentence_start`、`sentence_end`、`next_start`，只给剪辑用，不进导出。画面命中带 `boxes`（抽帧时刻和相对整帧的框），不进导出，也不进 API 响应。
 6. 临时帧在 `data/frames/{job_id}`，临时音频在 `data/audio/{job_id}`。任务结束就删，除非 `EVC_KEEP_FRAMES=1`。
-7. `POST /api/jobs/{id}/cut` 生成 `clean.mp4`。预览在原片和剪辑结果之间切换。
+7. `POST /api/jobs/{id}/cut` 生成 `clean.mp4`。渲染先按遮挡打码，再按保留段剪接。预览在原片和剪辑结果之间切换。
 
 进度用约 700 ms 轮询 `GET /api/jobs/{id}`，也有 SSE `/events`。取消要停掉抽帧进程、音频进程，并关掉画面模型和 ASR 客户端。画面识别失败的帧号记在任务的 `failed_frames_json`。全部帧都失败时任务失败；只有一部分失败时任务完成，并写明失败帧数和最后一次错误。`POST /api/jobs/{id}/retry-frames` 只重试失败的画面帧，并和已有画面命中合在一起；没记下帧号就重跑全部画面。口播结果和转写文本都保留，不会为了补画面再调腾讯云或重判文字。`POST /api/jobs/{id}/retry-speech` 正文 `{part}`：`transcribe` 只在转写失败、还没有转写文本时重跑抽音频和腾讯云，然后再判定文字，不重跑画面；`judge` 只在已经有转写文本、文字判定失败或只按词表保住命中时重判文字，不再调用腾讯云，也不重跑画面。视频没有音轨，或未登录而跳过口播的，不提供这两个按钮。前面还有任务时排到队尾。重试种类记在 `retry_part`，程序重新打开后排队中的重试仍按这一档跑，不会改成整段重来。
 
@@ -71,13 +72,23 @@
 
 ## 自动剪辑
 
-`plan_cuts(duration, findings, padding, silences=...)` 返回要删的区间和要留的区间。
+`plan_speech_cuts` 只为口播命中生成删除段。画面命中不产生删除段。
 
-- 画面：`padding` 向两侧对称扩展。界面上的边距只按这个语义给画面用，范围 0–2 秒。
-- 口播：初始删除段用被引用的那几个字的起止（`start_sec`–`end_sec`），不把 `sentence_start`–`sentence_end` 整句放进去。句首只收很短的一段（不超过 0.05 秒，并且不超过画面边距）。句尾再覆盖大约一个字（约 0.26 秒）。画面边距不拉长口播。若 FFmpeg `silencedetect` 在这几个字的结尾附近找到停顿，切在停顿上，使下一句开头不带上一句的最后一个字。下一句的时间戳若落在这个停顿之后，不要切进下一句的起音。两句时间戳几乎贴在一起且没有停顿时，仍向后多切大约一个字。
-- 整句时间只在选中删除段时显示，方便把边缘再扩到没说中的半句。手改后的秒数是绝对时间，不再套画面边距，也不再加口播句尾。没有句子边界的旧命中同样按自己的 `start_sec`–`end_sec` 做句尾补偿。
-- 保留段短于 0.12 秒就丢掉。全部被切掉则报错，不生成空视频。
-- 编码是 libx264 veryfast、crf 22、yuv420p、aac，并加 `+faststart`。音轨编码失败就退回只有画面。剪辑前会探测静音；探测失败就只用时间戳，不要让静音探测失败把整个剪辑打挂。
+- 口播按整句删。句子按 `。！？!?；;…` 切，没有终止标点且间隔小于 0.6 秒的腾讯云分段接成一句，单句最长 20 秒。
+- 切点在音频上找：16 kHz、200–3800 Hz、5 ms 一帧的能量，门限按全片 10/90 分位自适应。优先切在句间停顿里（给两边各留约 80 ms），没有停顿取能量谷，没有包络才用时间戳。方法记在每段的 `method_start` / `method_end`。
+- 切点吸附到视频帧起点。音频 `atrim` 用吸附后的秒数，保留段两端各 8 ms 淡入淡出。视频 `trim` 用保留段原来的起止（`_video_start` / `_video_end`），避免毫秒取整后再减半帧把仍在段内的边界帧丢掉。
+- 画面命中不剪，只遮挡。界面上的「遮挡余量」0–0.5 秒只影响遮挡起止。
+- 手改的删除段是绝对时间，只做帧吸附。
+- 保留段短于 0.12 秒就丢掉。全部被切掉则报错，不生成空视频。删除段超过 200 条也报错。
+- 编码是 libx264 veryfast、crf 22、yuv420p、aac，并加 `+faststart`。音轨编码失败就退回只有画面。静音探测失败不能把整个剪辑打挂。
+
+## 画面遮挡
+
+- 画面模型在每条命中返回 `框`（0–1000 千分比）。`bbox.py` 统一成相对显示后整帧的 0–1 小数。闪帧放大图按 `Frame.crop` 映射回整帧。面积在贴回整帧之后再检查。
+- 轨迹：模型框附近找笔画收紧，再模板匹配逐帧跟踪，出现和消失各多盖 2 帧，然后压成位置不变的分段（段内取并集，最多 300 段）。没有 opencv 或模板太平时退回 `model_only`。
+- 渲染：每条遮挡一个固定大小的块，`crop` 加效果再 `overlay`。位置和 `enable` 用分段表达式。分段很多时把相加折成平衡树，因为求值栈大约只有 100 层，平铺超过约 99 段会报无法分配内存。先遮挡，再按保留段 `trim` / `concat`。滤镜图写文件传给 ffmpeg（老版本 `-filter_complex_script`，7.0 以后 `-/filter_complex`）。同一条遮挡的分段不能重叠。滤镜坐标取偶数。
+- 贴纸：内置灰、黑、白三种纯色块。上传 PNG 不超过 2 MB，存 `data/stickers/{sha1}.png`。贴纸下面垫马赛克。
+- 接口：`GET/PUT /jobs/{id}/masks`、`POST/GET /stickers`、`GET /stickers/{id}`。`boxes`、`method_start`、`unit_text` 和遮挡都不进 8 列导出。遮挡保存的防抖计时器和删除段保存的计时器分开，不要共用。
 
 ## 预览
 
@@ -100,6 +111,9 @@
 - `GET /jobs/{id}/export?fmt=json|xlsx`
 - `POST /jobs/export`，正文 `{ids}`，至少 2 个、最多 20 个。已完成的视频合成一个 Excel：结果表在原来的 8 列前加「视频」，未完成的只记在「任务信息」里。单视频导出的 8 列不变
 - `POST /jobs/{id}/cut`，正文 `{padding_sec}`
+- `GET /jobs/{id}/masks`，`PUT /jobs/{id}/masks`。保存时把同一条遮挡里重叠的分段收成不重叠
+- `POST /stickers`，multipart 字段 `file`，只收不超过 2 MB 的 PNG
+- `GET /stickers`，`GET /stickers/{id}` 返回 `image/png`
 - `POST /system/open-dir`，打开 `exports` 或 `data`
 
 允许的上传扩展名：mp4、mov、mkv、avi、webm、m4v、flv、wmv、mpeg、mpg、ts。单文件最大 2GB。队列满返回 409。
@@ -132,5 +146,5 @@ PYTHONPATH=".deps:$PYTHONPATH" python3 run.py --no-window --browser
 
 - 后端行为：`PYTHONPATH=".deps:$PYTHONPATH" python3 -m pytest -q`。现有覆盖包括提示词禁推测、口播原文必须在句中、画面和口播不合并、剪辑边界、设置不泄漏密钥、模拟流水线、批量上传。
 - 改了界面：`cd frontend && npm run build`。预览相关改动要确认 `sources[].type` 仍在。这台机器没有 Chrome / Firefox，无法做点击级浏览器验收时，要在回复里说明只做了构建和接口检查。
-- 不要为了修一个边界把对称边距套回口播，也不要为了消掉句尾一个字去切掉下一句的第一个字。
+- 不要回到按引用字数加固定句尾的做法；边界问题先看 `method` 是不是 `valley` / `timestamp`，再调 `speech_bounds.py` 的门限，不放宽搜索窗。
 - 不要把模拟识别、缺密钥跳过口播、或单任务队列改成静默失败。缺密钥和坏视频都要在任务的 `message` / `error` 里用中文写清楚。
