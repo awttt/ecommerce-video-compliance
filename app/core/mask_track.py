@@ -1,0 +1,739 @@
+"""把一条画面命中收成时间不重叠的遮挡分段。"""
+
+from __future__ import annotations
+
+import asyncio
+import bisect
+import logging
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from app.core.ffmpeg import VideoProbe, ffmpeg_slot, resolve_bin, spawn_process, thread_args, vfr_args
+from app.schemas import Finding
+
+log = logging.getLogger(__name__)
+
+TRACK_SCORE = 0.45
+EDGE_FRAMES = 2
+LOST_BREAK_SEC = 0.5
+REFINE_EXPAND = 0.5
+REFINE_MIN_EXPAND_PX = 40
+PAD_RATIO = 0.06
+PAD_MIN_PX = 4
+LOOSE_PAD_RATIO = 0.15
+SEARCH_RATIO = 0.3
+MIN_SEARCH_PX = 8
+PIECE_TOLERANCE_PX = (3, 6, 12, 24)
+MAX_PIECES = 300
+REGION_MAX_W = 640
+REGION_MAX_H = 360
+MIN_TEMPLATE_STD = 5.0
+MAX_SCAN_SEC = 120.0
+_PTS_TIME = re.compile(r"pts_time:([0-9eE.+\-]+)")
+
+
+@dataclass
+class MaskPiece:
+    start_sec: float
+    end_sec: float
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+@dataclass
+class MaskTrack:
+    pieces: list[MaskPiece]
+    method: str
+
+
+def _cv_available() -> bool:
+    try:
+        import cv2  # noqa: F401
+        import numpy  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def refine_box(gray, box: tuple[int, int, int, int]) -> tuple[tuple[int, int, int, int], bool]:
+    """在模型框附近找文字笔画，返回收紧后的框和是否可信。不可信时原样返回模型框。"""
+    import cv2
+
+    height_px, width_px = gray.shape[:2]
+    x, y, w, h = box
+    if w < 2 or h < 2:
+        return box, False
+    ex = max(int(w * REFINE_EXPAND), REFINE_MIN_EXPAND_PX)
+    ey = max(int(h * REFINE_EXPAND), REFINE_MIN_EXPAND_PX)
+    x0, y0 = max(0, x - ex), max(0, y - ey)
+    x1, y1 = min(width_px, x + w + ex), min(height_px, y + h + ey)
+    roi = gray[y0:y1, x0:x1]
+    if roi.size == 0:
+        return box, False
+    k = max(3, int(round(h * 0.5)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
+    strokes = cv2.max(cv2.morphologyEx(roi, cv2.MORPH_TOPHAT, kernel), cv2.morphologyEx(roi, cv2.MORPH_BLACKHAT, kernel))
+    _, mask = cv2.threshold(strokes, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    join = cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(round(h * 0.6))), 3))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, join)
+    count, _labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    parts = []
+    for index in range(1, count):
+        cx, cy, cw, ch, area = (int(v) for v in stats[index])
+        if area >= 6 and 0.25 * h <= ch <= 2.5 * h:
+            parts.append((cx, cy, cx + cw, cy + ch))
+    mx0, my0, mx1, my1 = x - x0, y - y0, x - x0 + w, y - y0 + h
+    picked = [p for p in parts if not (p[2] < mx0 or p[0] > mx1 or p[3] < my0 or p[1] > my1)]
+    if not picked:
+        return box, False
+    # 沿同一行往两边长：竖直方向和已选部分重叠一半以上、水平间隔不超过一个字高的，也收进来
+    grown = True
+    while grown:
+        grown = False
+        ux0, uy0 = min(p[0] for p in picked), min(p[1] for p in picked)
+        ux1, uy1 = max(p[2] for p in picked), max(p[3] for p in picked)
+        for p in parts:
+            if p in picked:
+                continue
+            overlap = min(p[3], uy1) - max(p[1], uy0)
+            gap = max(p[0] - ux1, ux0 - p[2], 0)
+            if overlap >= 0.5 * (p[3] - p[1]) and gap <= h:
+                picked.append(p)
+                grown = True
+    ux0, uy0 = min(p[0] for p in picked), min(p[1] for p in picked)
+    ux1, uy1 = max(p[2] for p in picked), max(p[3] for p in picked)
+    refined = (x0 + ux0, y0 + uy0, ux1 - ux0, uy1 - uy0)
+    ratio = (refined[2] * refined[3]) / float(w * h)
+    shift = ((refined[0] + refined[2] / 2 - x - w / 2) ** 2 + (refined[1] + refined[3] / 2 - y - h / 2) ** 2) ** 0.5
+    if not (0.3 <= ratio <= 3.0) or shift > 0.5 * (w * w + h * h) ** 0.5:
+        return box, False
+    return refined, True
+
+
+def compress(
+    frames: list[tuple[int, tuple[int, int, int, int]]],
+    tolerance: int,
+) -> list[tuple[int, int, tuple[int, int, int, int]]]:
+    """frames 是 [(全片帧号, (x0, y0, x1, y1))]，帧号升序。返回 [(首帧号, 末帧号, 并集框)]。
+
+    帧号不连续，或四条边任一条离本段第一帧超过 tolerance，就开新段。
+    """
+    if not frames:
+        return []
+    pieces: list[tuple[int, int, tuple[int, int, int, int]]] = []
+    start_index, base = frames[0]
+    end_index = start_index
+    ux0, uy0, ux1, uy1 = base
+    for index, box in frames[1:]:
+        jumped = index != end_index + 1
+        moved = any(abs(box[edge] - base[edge]) > tolerance for edge in range(4))
+        if jumped or moved:
+            pieces.append((start_index, end_index, (ux0, uy0, ux1, uy1)))
+            start_index = end_index = index
+            base = box
+            ux0, uy0, ux1, uy1 = box
+            continue
+        end_index = index
+        ux0, uy0 = min(ux0, box[0]), min(uy0, box[1])
+        ux1, uy1 = max(ux1, box[2]), max(uy1, box[3])
+    pieces.append((start_index, end_index, (ux0, uy0, ux1, uy1)))
+    return pieces
+
+
+def compress_within_limit(
+    frames: list[tuple[int, tuple[int, int, int, int]]],
+) -> list[tuple[int, int, tuple[int, int, int, int]]]:
+    chosen: list[tuple[int, int, tuple[int, int, int, int]]] = []
+    for tolerance in PIECE_TOLERANCE_PX:
+        chosen = compress(frames, tolerance)
+        if len(chosen) <= MAX_PIECES:
+            return chosen
+    return _compress_capped(frames)
+
+
+def _compress_capped(
+    frames: list[tuple[int, tuple[int, int, int, int]]],
+) -> list[tuple[int, int, tuple[int, int, int, int]]]:
+    if not frames:
+        return []
+    chunk = max(1, math.ceil(len(frames) / MAX_PIECES))
+    pieces: list[tuple[int, int, tuple[int, int, int, int]]] = []
+    buf = [frames[0]]
+    for item in frames[1:]:
+        if item[0] != buf[-1][0] + 1 or len(buf) >= chunk:
+            pieces.append(_union_frames(buf))
+            buf = [item]
+        else:
+            buf.append(item)
+    pieces.append(_union_frames(buf))
+    return pieces
+
+
+def _union_frames(
+    frames: list[tuple[int, tuple[int, int, int, int]]],
+) -> tuple[int, int, tuple[int, int, int, int]]:
+    x0 = min(box[0] for _, box in frames)
+    y0 = min(box[1] for _, box in frames)
+    x1 = max(box[2] for _, box in frames)
+    y1 = max(box[3] for _, box in frames)
+    return frames[0][0], frames[-1][0], (x0, y0, x1, y1)
+
+
+def model_only_track(
+    boxes,
+    *,
+    interval: float,
+    frame_times: list[float],
+    duration: float,
+    display_size: tuple[int, int],
+    margin_sec: float,
+) -> MaskTrack:
+    ordered = sorted(boxes, key=lambda item: float(item.get("t") or 0))
+    width, height = display_size
+    count = len(ordered)
+    mids = [
+        (float(ordered[index]["t"]) + float(ordered[index + 1]["t"])) / 2
+        for index in range(count - 1)
+    ]
+    pieces: list[MaskPiece] = []
+    for index, box in enumerate(ordered):
+        moment = float(box["t"])
+        start = moment - interval if index == 0 else mids[index - 1]
+        end = moment + interval if index == count - 1 else mids[index]
+        if index == 0:
+            start -= margin_sec
+        if index == count - 1:
+            end += margin_sec
+        start = min(max(0.0, start), duration)
+        end = min(max(0.0, end), duration)
+        start = _snap_down(start, frame_times)
+        end = _snap_up(end, frame_times)
+        start = min(max(0.0, start), duration)
+        end = min(max(0.0, end), duration)
+        neighbors = [ordered[pos] for pos in (index - 1, index, index + 1) if 0 <= pos < count]
+        rect = _union_sample_boxes(neighbors, width, height)
+        if width > 0 and height > 0 and rect is not None:
+            rect = _expand_px(*rect, LOOSE_PAD_RATIO, width, height)
+            piece = _piece_from_px(start, end, rect, width, height)
+        else:
+            piece = MaskPiece(
+                start_sec=start,
+                end_sec=end,
+                x=round(float(box["x"]), 4),
+                y=round(float(box["y"]), 4),
+                w=round(float(box["w"]), 4),
+                h=round(float(box["h"]), 4),
+            )
+        if piece.end_sec > piece.start_sec:
+            pieces.append(piece)
+    return MaskTrack(pieces=_separate(pieces), method="model_only")
+
+
+async def build_track(
+    video: Path,
+    finding: Finding,
+    *,
+    probe: VideoProbe,
+    frame_times: list[float],
+    sample_fps: float,
+    margin_sec: float = 0.0,
+) -> MaskTrack | None:
+    """finding.boxes 为空返回 None。其余情况一定返回轨迹，失败就退回 model_only。"""
+    boxes = sorted(finding.boxes or [], key=lambda item: float(item.get("t") or 0))
+    if not boxes:
+        return None
+    interval = 2.0 if sample_fps <= 0 else min(2.0, 1.0 / sample_fps)
+    width, height = probe.display_width, probe.display_height
+    duration = probe.duration
+
+    def fallback() -> MaskTrack:
+        return model_only_track(
+            boxes,
+            interval=interval,
+            frame_times=frame_times,
+            duration=duration,
+            display_size=(width, height),
+            margin_sec=margin_sec,
+        )
+
+    span = float(boxes[-1]["t"]) - float(boxes[0]["t"])
+    if not _cv_available() or not frame_times or width <= 0 or height <= 0 or span > MAX_SCAN_SEC:
+        return fallback()
+    t0 = min(max(0.0, float(boxes[0]["t"]) - interval), duration)
+    t1 = min(max(t0, float(boxes[-1]["t"]) + interval), duration)
+    region = _scan_region(boxes, width, height)
+    if region is None or t1 <= t0:
+        return fallback()
+    scale = min(1.0, REGION_MAX_W / region[2], REGION_MAX_H / region[3])
+    try:
+        loaded = await read_region_frames(video, t0, t1, region, scale, probe.start_time)
+    except Exception as exc:
+        log.warning("读取遮挡区域失败：%s", exc)
+        return fallback()
+    if not loaded:
+        return fallback()
+    times, frames = loaded
+    try:
+        return await asyncio.to_thread(
+            _track_sync,
+            times,
+            frames,
+            boxes,
+            region,
+            scale,
+            probe,
+            frame_times,
+            interval,
+            margin_sec,
+        )
+    except Exception as exc:
+        log.warning("遮挡跟踪失败：%s", exc)
+        return fallback()
+
+
+async def read_region_frames(
+    video: Path,
+    start: float,
+    end: float,
+    region: tuple[int, int, int, int],
+    scale: float,
+    start_time: float,
+) -> tuple[list[float], object] | None:
+    """解出 [start, end] 内每一帧的这块区域，灰度、按 scale 缩小。"""
+    import numpy as np
+
+    rx, ry, rw, rh = region
+    ow = max(2, int(rw * scale) // 2 * 2)
+    oh = max(2, int(rh * scale) // 2 * 2)
+    vf = f"crop={rw}:{rh}:{rx}:{ry},scale={ow}:{oh}:flags=area,format=gray,showinfo"
+    cmd = [
+        resolve_bin("ffmpeg"),
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-nostdin",
+        *thread_args(),
+        "-copyts",
+        "-ss",
+        f"{start + start_time:.6f}",
+        "-t",
+        f"{end - start:.6f}",
+        "-i",
+        str(video),
+        "-map",
+        "0:v:0",
+        "-an",
+        "-vf",
+        vf,
+        *(await vfr_args()),
+        "-f",
+        "rawvideo",
+        *thread_args(),
+        "-",
+    ]
+    async with ffmpeg_slot():
+        proc = await spawn_process(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+    code = proc.returncode or 0
+    text = stderr.decode("utf-8", errors="replace")
+    times = [float(item) - start_time for item in _PTS_TIME.findall(text)]
+    frame_bytes = oh * ow
+    count = len(stdout) // frame_bytes if frame_bytes else 0
+    if code != 0 or abs(len(times) - count) > 2:
+        return None
+    kept = min(len(times), count)
+    if kept <= 0:
+        return None
+    frames = np.frombuffer(stdout, dtype=np.uint8, count=kept * frame_bytes).reshape(kept, oh, ow)
+    return times[:kept], frames
+
+
+def _track_sync(
+    times: list[float],
+    frames,
+    boxes: list[dict],
+    region: tuple[int, int, int, int],
+    scale: float,
+    probe: VideoProbe,
+    frame_times: list[float],
+    interval: float,
+    margin_sec: float,
+) -> MaskTrack:
+    import numpy as np
+
+    width, height = probe.display_width, probe.display_height
+    rx, ry, _rw, _rh = region
+    count = len(times)
+    if count == 0 or scale <= 0:
+        return model_only_track(
+            boxes,
+            interval=interval,
+            frame_times=frame_times,
+            duration=probe.duration,
+            display_size=(width, height),
+            margin_sec=margin_sec,
+        )
+
+    def to_region(box: dict) -> tuple[int, int, int, int]:
+        return (
+            int(round((float(box["x"]) * width - rx) * scale)),
+            int(round((float(box["y"]) * height - ry) * scale)),
+            max(0, int(round(float(box["w"]) * width * scale))),
+            max(0, int(round(float(box["h"]) * height * scale))),
+        )
+
+    sample_frames: list[int] = []
+    refined: list[tuple[int, int, int, int]] = []
+    trusted: list[bool] = []
+    for box in boxes:
+        nearest = min(range(count), key=lambda index: abs(times[index] - float(box["t"])))
+        sample_frames.append(nearest)
+        tight, ok = refine_box(frames[nearest], to_region(box))
+        refined.append(tight)
+        trusted.append(ok)
+
+    templates: list[tuple[object, int, int] | None] = []
+    usable: list[int] = []
+    for index, box in enumerate(refined):
+        template, origin = _cut_template(frames[sample_frames[index]], box)
+        if template is None or float(np.std(template)) < MIN_TEMPLATE_STD:
+            templates.append(None)
+            continue
+        templates.append((template, origin[0], origin[1]))
+        usable.append(index)
+    if not usable:
+        return model_only_track(
+            boxes,
+            interval=interval,
+            frame_times=frame_times,
+            duration=probe.duration,
+            display_size=(width, height),
+            margin_sec=margin_sec,
+        )
+
+    positions: list[tuple[int, int]] = [(0, 0)] * count
+    sizes: list[tuple[int, int]] = [(0, 0)] * count
+    scores: list[float] = [0.0] * count
+    owners: list[int] = [usable[0]] * count
+    for index in range(count):
+        owner = min(usable, key=lambda item: (abs(sample_frames[item] - index), item))
+        template, _origin_x, _origin_y = templates[owner]
+        height_t, width_t = template.shape[:2]
+        if index > 0 and scores[index - 1] >= TRACK_SCORE:
+            pred_x, pred_y = positions[index - 1]
+        else:
+            pred_x, pred_y = refined[owner][0], refined[owner][1]
+        found = _match(frames[index], template, pred_x, pred_y)
+        positions[index] = found[0]
+        sizes[index] = (width_t, height_t)
+        scores[index] = found[1]
+        owners[index] = owner
+
+    first = min(sample_frames)
+    last = max(sample_frames)
+    start = first
+    while start > 0 and scores[start - 1] >= TRACK_SCORE:
+        start -= 1
+    end = last
+    while end + 1 < count and scores[end + 1] >= TRACK_SCORE:
+        end += 1
+
+    keep = [False] * count
+    for index in range(start, end + 1):
+        keep[index] = True
+    sample_set = set(sample_frames)
+    cursor = start
+    while cursor <= end:
+        if scores[cursor] >= TRACK_SCORE:
+            cursor += 1
+            continue
+        stop = cursor
+        while stop <= end and scores[stop] < TRACK_SCORE:
+            stop += 1
+        later = times[stop] if stop < count else times[stop - 1]
+        if not any(index in sample_set for index in range(cursor, stop)) and later - times[cursor] > LOST_BREAK_SEC:
+            for index in range(cursor, stop):
+                keep[index] = False
+        cursor = stop
+
+    good = [index for index in range(count) if keep[index] and scores[index] >= TRACK_SCORE]
+    for index in range(count):
+        if not keep[index] or scores[index] >= TRACK_SCORE or not good:
+            continue
+        earlier = [item for item in good if item < index]
+        donor = earlier[-1] if earlier else next(item for item in good if item > index)
+        positions[index] = positions[donor]
+        sizes[index] = sizes[donor]
+        owners[index] = owners[donor]
+
+    rows: list[tuple[int, tuple[int, int, int, int]] | None] = []
+    previous_full = -1
+    for index in range(count):
+        if not keep[index]:
+            rows.append(None)
+            continue
+        rect = _frame_rect(positions[index], sizes[index], owners[index], trusted, rx, ry, scale, width, height)
+        full = _nearest_frame(times[index], frame_times)
+        if full <= previous_full:
+            if rows and rows[-1] is not None and rows[-1][0] == full:
+                rows[-1] = (full, _union_rect(rows[-1][1], rect))
+            continue
+        rows.append((full, rect))
+        previous_full = full
+
+    segments: list[list[tuple[int, tuple[int, int, int, int]]]] = []
+    current: list[tuple[int, tuple[int, int, int, int]]] = []
+    for row in rows:
+        if row is None:
+            if current:
+                segments.append(current)
+                current = []
+            continue
+        current.append(row)
+    if current:
+        segments.append(current)
+    extended = [_extend_segment(segment, frame_times, margin_sec) for segment in segments if segment]
+    extended = _clip_ranges(extended)
+    raw: list[tuple[int, int, tuple[int, int, int, int]]] = []
+    for segment in extended:
+        raw.extend(compress_within_limit(segment))
+    pieces = [
+        _piece_from_px(
+            frame_times[start_index],
+            _end_time(end_index, frame_times, probe.duration),
+            rect,
+            width,
+            height,
+        )
+        for start_index, end_index, rect in raw
+        if end_index >= start_index
+    ]
+    pieces = [item for item in pieces if item.end_sec > item.start_sec]
+    if not pieces:
+        return model_only_track(
+            boxes,
+            interval=interval,
+            frame_times=frame_times,
+            duration=probe.duration,
+            display_size=(width, height),
+            margin_sec=margin_sec,
+        )
+    return MaskTrack(pieces=_separate(pieces), method="tracked")
+
+
+def _cut_template(gray, box: tuple[int, int, int, int]):
+    x, y, w, h = box
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(gray.shape[1], x + w), min(gray.shape[0], y + h)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return None, (x, y)
+    return gray[y0:y1, x0:x1].copy(), (x0, y0)
+
+
+def _match(gray, template, pred_x: int, pred_y: int) -> tuple[tuple[int, int], float]:
+    import cv2
+
+    th, tw = template.shape[:2]
+    sx = max(MIN_SEARCH_PX, int(math.ceil(SEARCH_RATIO * tw)))
+    sy = max(MIN_SEARCH_PX, int(math.ceil(SEARCH_RATIO * th)))
+    x0 = max(0, int(math.floor(pred_x - sx)))
+    y0 = max(0, int(math.floor(pred_y - sy)))
+    x1 = min(gray.shape[1], int(math.ceil(pred_x + tw + sx)))
+    y1 = min(gray.shape[0], int(math.ceil(pred_y + th + sy)))
+    roi = gray[y0:y1, x0:x1]
+    if roi.shape[0] < th or roi.shape[1] < tw:
+        return (pred_x, pred_y), 0.0
+    result = cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED)
+    _min_val, max_val, _min_loc, max_loc = cv2.minMaxLoc(result)
+    if max_val is None or math.isnan(float(max_val)):
+        return (pred_x, pred_y), 0.0
+    return (x0 + int(max_loc[0]), y0 + int(max_loc[1])), float(max_val)
+
+
+def _frame_rect(position, size, owner, trusted, rx, ry, scale, width, height):
+    pos_x, pos_y = position
+    tpl_w, tpl_h = size
+    x = rx + pos_x / scale
+    y = ry + pos_y / scale
+    w = tpl_w / scale
+    h = tpl_h / scale
+    ratio = PAD_RATIO if trusted[owner] else LOOSE_PAD_RATIO
+    return _expand_px(x, y, x + w, y + h, ratio, width, height)
+
+
+def _extend_segment(segment, frame_times, margin_sec):
+    first = segment[0][0]
+    last = segment[-1][0]
+    first_box = segment[0][1]
+    last_box = segment[-1][1]
+    by_index = {index: box for index, box in segment}
+    edge_start = max(0, first - EDGE_FRAMES)
+    target = frame_times[edge_start] - margin_sec
+    start_idx = edge_start
+    while start_idx > 0 and frame_times[start_idx] > target + 1e-9:
+        start_idx -= 1
+    limit = len(frame_times) - 1
+    edge_end = min(limit, last + EDGE_FRAMES)
+    target_end = frame_times[edge_end] + margin_sec
+    end_idx = edge_end
+    while end_idx < limit and frame_times[end_idx] < target_end - 1e-9:
+        end_idx += 1
+    output = []
+    for index in range(start_idx, end_idx + 1):
+        if index < first:
+            box = first_box
+        elif index > last:
+            box = last_box
+        else:
+            box = by_index.get(index, first_box)
+        output.append((index, box))
+    return output
+
+
+def _clip_ranges(segments):
+    clipped = [list(segment) for segment in segments if segment]
+    for index in range(len(clipped) - 1):
+        if not clipped[index] or not clipped[index + 1]:
+            continue
+        if clipped[index][-1][0] < clipped[index + 1][0][0]:
+            continue
+        mid = (clipped[index][-1][0] + clipped[index + 1][0][0]) // 2
+        clipped[index] = [item for item in clipped[index] if item[0] <= mid]
+        clipped[index + 1] = [item for item in clipped[index + 1] if item[0] > mid]
+    return [segment for segment in clipped if segment]
+
+
+def _scan_region(boxes: list[dict], width: int, height: int) -> tuple[int, int, int, int] | None:
+    rects = [_sample_px(box, width, height) for box in boxes]
+    rects = [item for item in rects if item is not None]
+    if not rects:
+        return None
+    x0 = min(item[0] for item in rects)
+    y0 = min(item[1] for item in rects)
+    x1 = max(item[2] for item in rects)
+    y1 = max(item[3] for item in rects)
+    grow_x = max(REFINE_EXPAND * (x1 - x0), REFINE_MIN_EXPAND_PX)
+    grow_y = max(REFINE_EXPAND * (y1 - y0), REFINE_MIN_EXPAND_PX)
+    left = max(0, int(math.floor(x0 - grow_x)))
+    top = max(0, int(math.floor(y0 - grow_y)))
+    right = min(width, int(math.ceil(x1 + grow_x)))
+    bottom = min(height, int(math.ceil(y1 + grow_y)))
+    left, right = _even_edge(left, right, width)
+    top, bottom = _even_edge(top, bottom, height)
+    if right - left < 2 or bottom - top < 2:
+        return None
+    return left, top, right - left, bottom - top
+
+
+def _even_edge(start: int, end: int, limit: int) -> tuple[int, int]:
+    if start % 2:
+        start = max(0, start - 1)
+    if (end - start) % 2:
+        if end < limit:
+            end += 1
+        elif start >= 2:
+            start -= 2
+    start = max(0, min(start, limit))
+    end = max(start, min(end, limit))
+    if (end - start) % 2 and end > start:
+        end -= 1
+    return start, end
+
+
+def _sample_px(box: dict, width: int, height: int) -> tuple[float, float, float, float] | None:
+    if width <= 0 or height <= 0:
+        return None
+    x = float(box["x"]) * width
+    y = float(box["y"]) * height
+    return x, y, x + float(box["w"]) * width, y + float(box["h"]) * height
+
+
+def _union_sample_boxes(boxes, width: int, height: int):
+    rects = [item for item in (_sample_px(box, width, height) for box in boxes) if item is not None]
+    if not rects:
+        return None
+    return (
+        min(item[0] for item in rects),
+        min(item[1] for item in rects),
+        max(item[2] for item in rects),
+        max(item[3] for item in rects),
+    )
+
+
+def _union_rect(a, b):
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def _expand_px(x0, y0, x1, y1, ratio: float, width: int, height: int):
+    pad_x = max(ratio * max(0.0, x1 - x0), PAD_MIN_PX)
+    pad_y = max(ratio * max(0.0, y1 - y0), PAD_MIN_PX)
+    left = max(0, min(width, int(math.floor(x0 - pad_x))))
+    top = max(0, min(height, int(math.floor(y0 - pad_y))))
+    right = max(left, min(width, int(math.ceil(x1 + pad_x))))
+    bottom = max(top, min(height, int(math.ceil(y1 + pad_y))))
+    return left, top, right, bottom
+
+
+def _piece_from_px(start: float, end: float, rect, width: int, height: int) -> MaskPiece:
+    x0, y0, x1, y1 = rect
+    return MaskPiece(
+        start_sec=start,
+        end_sec=end,
+        x=round(x0 / width, 4),
+        y=round(y0 / height, 4),
+        w=round(max(0.0, x1 - x0) / width, 4),
+        h=round(max(0.0, y1 - y0) / height, 4),
+    )
+
+
+def _separate(pieces: list[MaskPiece]) -> list[MaskPiece]:
+    ordered = sorted(pieces, key=lambda item: (item.start_sec, item.end_sec))
+    for index in range(len(ordered) - 1):
+        current = ordered[index]
+        nxt = ordered[index + 1]
+        if current.end_sec > nxt.start_sec:
+            current.end_sec = nxt.start_sec
+    return [item for item in ordered if item.end_sec > item.start_sec]
+
+
+def _snap_down(sec: float, frame_times: list[float]) -> float:
+    if not frame_times:
+        return sec
+    index = bisect.bisect_right(frame_times, sec + 1e-9) - 1
+    if index < 0:
+        return sec
+    return frame_times[index]
+
+
+def _snap_up(sec: float, frame_times: list[float]) -> float:
+    if not frame_times:
+        return sec
+    index = bisect.bisect_left(frame_times, sec - 1e-9)
+    if index >= len(frame_times):
+        return sec
+    return frame_times[index]
+
+
+def _nearest_frame(sec: float, frame_times: list[float]) -> int:
+    index = bisect.bisect_left(frame_times, sec)
+    if index <= 0:
+        return 0
+    if index >= len(frame_times):
+        return len(frame_times) - 1
+    if abs(frame_times[index] - sec) < abs(frame_times[index - 1] - sec):
+        return index
+    return index - 1
+
+
+def _end_time(last_index: int, frame_times: list[float], duration: float) -> float:
+    if last_index + 1 < len(frame_times):
+        return frame_times[last_index + 1]
+    return duration

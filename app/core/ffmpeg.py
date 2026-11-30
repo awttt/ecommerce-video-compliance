@@ -244,6 +244,7 @@ class VideoProbe:
         pix_fmt: str = "",
         profile: str = "",
         start_time: float = 0.0,
+        rotation: int = 0,
     ):
         self.duration = duration
         self.has_video = has_video
@@ -255,6 +256,15 @@ class VideoProbe:
         self.pix_fmt = pix_fmt
         self.profile = profile
         self.start_time = start_time
+        self.rotation = rotation
+
+    @property
+    def display_width(self) -> int:
+        return self.height if self.rotation in (90, 270) else self.width
+
+    @property
+    def display_height(self) -> int:
+        return self.width if self.rotation in (90, 270) else self.height
 
 
 def _parse_rate(value: object) -> float:
@@ -345,7 +355,31 @@ async def probe_video(path: Path) -> VideoProbe:
         pix_fmt,
         profile,
         start_time,
+        _rotation_degrees(video),
     )
+
+
+def _rotation_degrees(video: dict | None) -> int:
+    """显示旋转角。先看 side_data_list 里的 rotation，再看 tags.rotate。"""
+    if not video:
+        return 0
+    raw = None
+    for item in video.get("side_data_list") or []:
+        if isinstance(item, dict) and item.get("rotation") not in (None, ""):
+            raw = item.get("rotation")
+            break
+    if raw is None:
+        tags = video.get("tags") or {}
+        if tags.get("rotate") not in (None, ""):
+            raw = tags.get("rotate")
+    if raw is None:
+        return 0
+    try:
+        value = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return 0
+    value %= 360
+    return min((0, 90, 180, 270), key=lambda item: min((value - item) % 360, (item - value) % 360))
 
 
 async def probe_frame_times(path: Path, start_time: float = 0.0) -> list[float]:
