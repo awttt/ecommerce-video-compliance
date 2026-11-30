@@ -1306,6 +1306,122 @@ body {
   vertical-align: middle;
 }
 
+.video-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 112px;
+  display: flex;
+}
+
+.mask-overlay {
+  position: absolute;
+  inset: 0;
+  bottom: 40px;
+  pointer-events: none;
+}
+
+.mask-stage {
+  position: absolute;
+}
+
+.mask-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid #fff;
+  pointer-events: auto;
+  cursor: move;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: cover;
+}
+
+.mask-box.is-mosaic {
+  background: repeating-linear-gradient(135deg, rgba(0, 0, 0, 0.45) 0 8px, rgba(255, 255, 255, 0.28) 8px 16px);
+}
+
+.mask-box.is-blur {
+  background: rgba(230, 230, 230, 0.55);
+}
+
+.mask-box.is-model-only {
+  border-style: dashed;
+}
+
+.mask-box.is-selected {
+  border-color: #1677ff;
+  z-index: 2;
+}
+
+.mask-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: #fff;
+  border: 1px solid #1677ff;
+  pointer-events: auto;
+}
+
+.mask-handle-nw { left: -5px; top: -5px; cursor: nwse-resize; }
+.mask-handle-ne { right: -5px; top: -5px; cursor: nesw-resize; }
+.mask-handle-sw { left: -5px; bottom: -5px; cursor: nesw-resize; }
+.mask-handle-se { right: -5px; bottom: -5px; cursor: nwse-resize; }
+
+.mask-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.mask-panel-bar,
+.mask-row,
+.mask-apply,
+.mask-sticker-option {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mask-apply {
+  gap: 6px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.mask-row {
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.mask-row.is-selected {
+  border-color: var(--brand);
+}
+
+.mask-row-text {
+  flex: 1;
+  min-width: 80px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mask-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--brand);
+  cursor: pointer;
+}
+
+.mask-sticker-option img {
+  width: 18px;
+  height: 18px;
+  object-fit: cover;
+}
+
 .app-shell .ant-empty-description {
   color: var(--ink-3);
   font-size: 13px;

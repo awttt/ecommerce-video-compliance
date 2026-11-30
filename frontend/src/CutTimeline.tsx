@@ -109,6 +109,12 @@ function snapTargets(cuts: CutSpan[], findings: Finding[], playhead: number, ign
 }
 
 function sentenceCaption(cut: CutSpan, findings: Finding[]): string {
+  const unit = (cut.unit_text || "").trim();
+  if (unit) {
+    const shown = unit.length > 40 ? `${unit.slice(0, 40)}…` : unit;
+    const unsure = [cut.method_start, cut.method_end].some((method) => method === "valley" || method === "timestamp");
+    return `删除整句：${shown}${unsure ? "（边界需确认，建议播放听一下）" : ""}`;
+  }
   const lines: string[] = [];
   const seen = new Set<string>();
   for (const finding of findings) {

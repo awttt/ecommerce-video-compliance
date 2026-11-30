@@ -4,6 +4,8 @@ import type {
   BatchResult,
   CutSpan,
   Job,
+  Mask,
+  MasksPayload,
   Settings,
 } from "./types";
 
@@ -202,6 +204,32 @@ export function saveCuts(id: string, cuts: CutSpan[]): Promise<Job> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ cuts }),
   });
+}
+
+export function getMasks(id: string): Promise<MasksPayload> {
+  return request<MasksPayload>(`/api/jobs/${id}/masks`);
+}
+
+export function saveMasks(id: string, masks: Mask[]): Promise<MasksPayload> {
+  return request<MasksPayload>(`/api/jobs/${id}/masks`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ masks }),
+  });
+}
+
+export function uploadSticker(file: File): Promise<{ id: string }> {
+  const body = new FormData();
+  body.append("file", file);
+  return request<{ id: string }>("/api/stickers", { method: "POST", body });
+}
+
+export function listStickers(): Promise<{ id: string }[]> {
+  return request<{ id: string }[]>("/api/stickers");
+}
+
+export function stickerUrl(id: string): string {
+  return `/api/stickers/${id}`;
 }
 
 export function renderEdit(id: string): Promise<Job> {

@@ -60,12 +60,19 @@ import {
   planEdit,
   renderEdit,
   saveCuts,
+  saveMasks,
+  getMasks,
+  listStickers,
+  uploadSticker,
   saveSettings,
 } from "./api";
 import { LoginPage, RegisterPage } from "./AuthPages";
 import { mcpAgentPrompt, mcpEndpoint } from "./mcpPrompt";
 import { showTestMenu } from "./testMenu";
 import { CutTimeline } from "./CutTimeline";
+import { MaskOverlay } from "./MaskOverlay";
+import { MaskPanel } from "./MaskPanel";
+import { newManualMask } from "./maskGeometry";
 import {
   directoryEntries,
   folderImportMessage,
@@ -81,7 +88,7 @@ import { FindingsTable, type FindingsTableHandle } from "./FindingsTable";
 import { findingKey } from "./findingsView";
 import { draftsFromPhrases, groupKey, phrasesFromDrafts, RULE_GROUPS } from "./ruleForm";
 import { diffCompanyRules } from "./ruleDiff";
-import { CATEGORY_COLOR, TERMINAL, type CutSpan, type Finding, type Job, type Settings } from "./types";
+import { CATEGORY_COLOR, TERMINAL, type CutSpan, type Finding, type Job, type Mask, type MaskStyle, type Settings, type Unlocated } from "./types";
 import { VideoPane, type PlayerControls } from "./VideoPane";
 
 const { Dragger } = Upload;
@@ -286,6 +293,15 @@ export function Shell() {
   const findingsRef = useRef<FindingsTableHandle>(null);
   const [editorOn, setEditorOn] = useState(false);
   const [cuts, setCuts] = useState<CutSpan[]>([]);
+  const [masks, setMasks] = useState<Mask[]>([]);
+  const [unlocated, setUnlocated] = useState<Unlocated[]>([]);
+  const [selectedMask, setSelectedMask] = useState<string | null>(null);
+  const [applyWhole, setApplyWhole] = useState(false);
+  const [stickers, setStickers] = useState<string[]>([]);
+  const [maskStyle, setMaskStyle] = useState<MaskStyle>("mosaic");
+  const [maskSticker, setMaskSticker] = useState<string | null>("builtin:gray");
+  const [playerElement, setPlayerElement] = useState<HTMLVideoElement | null>(null);
+  const [playing, setPlaying] = useState(false);
   const [previewMode, setPreviewMode] = useState<"original" | "segment" | "keep">("keep");
   const [selectedCut, setSelectedCut] = useState<CutSpan | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
@@ -302,7 +318,10 @@ export function Shell() {
   const seenJob = useRef<string | null>(null);
   const saveTimer = useRef(0);
   const saveToken = useRef(0);
+  const maskSaveTimer = useRef(0);
+  const maskSaveToken = useRef(0);
   const cutsRef = useRef(cuts);
+  const masksRef = useRef(masks);
   const previewRef = useRef(previewMode);
   const selectedCutRef = useRef(selectedCut);
   const sourceRef = useRef(source);
@@ -311,6 +330,7 @@ export function Shell() {
   const lastTime = useRef(0);
   const pendingSeek = useRef<number | null>(null);
   cutsRef.current = cuts;
+  masksRef.current = masks;
   previewRef.current = previewMode;
   selectedCutRef.current = selectedCut;
   sourceRef.current = source;
@@ -581,13 +601,34 @@ export function Shell() {
     if (seenJob.current === job.id) return;
     seenJob.current = job.id;
     window.clearTimeout(saveTimer.current);
+    window.clearTimeout(maskSaveTimer.current);
+    maskSaveToken.current += 1;
     setActiveKey("");
     setPreviewMode("keep");
     setSelectedCut(null);
+    setSelectedMask(null);
+    setMasks([]);
+    setUnlocated([]);
     setCurrentTime(0);
     lastTime.current = 0;
     setEditorOn(Boolean(job.has_edit_plan));
     setCuts(job.cuts ?? []);
+    if (job.has_edit_plan) {
+      const id = job.id;
+      getMasks(id)
+        .then((payload) => {
+          if (seenJob.current !== id) return;
+          setMasks(payload.masks);
+          setUnlocated(payload.unlocated);
+        })
+        .catch(() => undefined);
+      listStickers()
+        .then((items) => {
+          if (seenJob.current !== id) return;
+          setStickers(items.map((item) => item.id));
+        })
+        .catch(() => undefined);
+    }
   }, [job]);
 
   const jobId = job?.id;
@@ -872,11 +913,29 @@ export function Shell() {
     }, 500);
   }
 
-  function handleTime(sec: number, playing: boolean) {
+  function rememberMasks(next: Mask[]) {
+    setMasks(next);
+    if (!job) return;
+    const token = ++maskSaveToken.current;
+    const id = job.id;
+    window.clearTimeout(maskSaveTimer.current);
+    maskSaveTimer.current = window.setTimeout(() => {
+      saveMasks(id, next)
+        .then((saved) => {
+          if (maskSaveToken.current !== token) return;
+          setMasks(saved.masks);
+          setUnlocated(saved.unlocated);
+        })
+        .catch((error: Error) => message.error(error.message));
+    }, 600);
+  }
+
+  function handleTime(sec: number, isPlaying: boolean) {
+    setPlaying((prev) => (prev === isPlaying ? prev : isPlaying));
     const previous = lastTime.current;
     lastTime.current = sec;
     if (editorOnRef.current) setCurrentTime(sec);
-    if (sourceRef.current !== "media" || !playing || scrubRef.current || !editorOnRef.current) return;
+    if (sourceRef.current !== "media" || !isPlaying || scrubRef.current || !editorOnRef.current) return;
     if (sec < previous || sec - previous > 0.45) return;
     if (previewRef.current === "keep") {
       const hit = cutsRef.current.find((cut) => previous < cut.start_sec + 0.02 && sec >= cut.start_sec && sec < cut.end_sec - 0.03);
@@ -891,19 +950,37 @@ export function Shell() {
     }
   }
 
+  async function loadEditorExtras(id: string) {
+    const payload = await getMasks(id);
+    setMasks(payload.masks);
+    setUnlocated(payload.unlocated);
+    const items = await listStickers();
+    setStickers(items.map((item) => item.id));
+  }
+
   async function enterEditor() {
     if (!job || editAction !== null) return;
     if (job.has_edit_plan) {
       setEditorOn(true);
       setCuts(job.cuts);
       setSource("media");
+      try {
+        await loadEditorExtras(job.id);
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : "读取遮挡失败");
+      }
       return;
     }
     setEditAction("plan");
     try {
       const next = await planEdit(job.id, padding);
+      const payload = await getMasks(next.id);
+      const items = await listStickers();
       setJob(next);
       setCuts(next.cuts);
+      setMasks(payload.masks);
+      setUnlocated(payload.unlocated);
+      setStickers(items.map((item) => item.id));
       setEditorOn(true);
       setSource("media");
     } catch (error) {
@@ -917,8 +994,12 @@ export function Shell() {
     if (!job || editAction !== null) return;
     const token = ++saveToken.current;
     window.clearTimeout(saveTimer.current);
+    const maskToken = ++maskSaveToken.current;
+    window.clearTimeout(maskSaveTimer.current);
     setEditAction("render");
     try {
+      await saveMasks(job.id, masksRef.current);
+      if (saveToken.current !== token || maskSaveToken.current !== maskToken) return;
       const saved = await saveCuts(job.id, cutsRef.current);
       if (saveToken.current !== token) return;
       const next = await renderEdit(saved.id);
@@ -1291,8 +1372,25 @@ export function Shell() {
                       loading={job.preview_status === "pending"}
                       emptyText={job.preview_status === "failed" && job.preview_hint ? job.preview_hint : "还没有可预览的视频"}
                       onTime={handleTime}
+                      overlay={
+                        editorOn && source === "media" ? (
+                          <MaskOverlay
+                            element={playerElement}
+                            masks={masks}
+                            currentTime={currentTime}
+                            selectedId={selectedMask}
+                            editable={!playing}
+                            applyWhole={applyWhole}
+                            onSelect={setSelectedMask}
+                            onChange={(next) => {
+                              rememberMasks(masksRef.current.map((item) => (item.id === next.id ? next : item)));
+                            }}
+                          />
+                        ) : null
+                      }
                       onReady={(player) => {
                         seekRef.current = player.seek;
+                        setPlayerElement(player.element);
                         if (pendingSeek.current == null) return;
                         const sec = pendingSeek.current;
                         pendingSeek.current = null;
@@ -1310,6 +1408,7 @@ export function Shell() {
                       />
                     ) : null}
                     {editorOn && job.duration_sec ? (
+                      <>
                       <CutTimeline
                         jobId={job.id}
                         duration={job.duration_sec}
@@ -1329,6 +1428,45 @@ export function Shell() {
                           if (previewRef.current === "segment") seekOriginal(cut.start_sec, true);
                         }}
                       />
+                      <MaskPanel
+                        masks={masks}
+                        unlocated={unlocated}
+                        stickers={stickers}
+                        duration={job.duration_sec}
+                        selectedId={selectedMask}
+                        style={maskStyle}
+                        sticker={maskSticker}
+                        applyWhole={applyWhole}
+                        onApplyWhole={setApplyWhole}
+                        onStyle={(style, sticker) => {
+                          setMaskStyle(style);
+                          setMaskSticker(sticker);
+                        }}
+                        onSelect={(id) => {
+                          setSelectedMask(id);
+                          const start = masksRef.current.find((item) => item.id === id)?.pieces[0]?.start_sec;
+                          if (start != null) seekOriginal(start, false);
+                        }}
+                        onChange={rememberMasks}
+                        onAddManual={() => {
+                          const created = newManualMask(
+                            currentTime,
+                            job.duration_sec || 0,
+                            maskStyle,
+                            maskStyle === "sticker" ? maskSticker : null,
+                          );
+                          rememberMasks([...masksRef.current, created]);
+                          setSelectedMask(created.id);
+                        }}
+                        onUpload={async (file) => {
+                          const saved = await uploadSticker(file);
+                          setStickers((prev) => [saved.id, ...prev.filter((item) => item !== saved.id)]);
+                          setMaskSticker(saved.id);
+                          setMaskStyle("sticker");
+                        }}
+                        onSeek={(sec) => seekOriginal(sec, false)}
+                      />
+                      </>
                     ) : job.duration_sec ? (
                       <div
                         className="timeline"
@@ -1431,13 +1569,13 @@ export function Shell() {
                           剪辑
                         </Button>
                       ) : null}
-                      <InputNumber min={0} max={2} step={0.1} value={padding} onChange={(value) => setPadding(Number(value) || 0)} addonAfter="画面边距" />
+                      <InputNumber min={0} max={0.5} step={0.05} value={padding} onChange={(value) => setPadding(Number(value) || 0)} addonAfter="遮挡余量" />
                       {editorOn ? (
                         <>
                           <Button
                             type={job.edit_rendered && sameCuts(cuts, job.cuts ?? []) ? "default" : "primary"}
                             loading={editAction === "render"}
-                            disabled={editBusy || cuts.length === 0}
+                            disabled={editBusy || (cuts.length === 0 && !masks.some((item) => item.enabled))}
                             onClick={() => generateEdit()}
                           >
                             {job.edit_rendered && sameCuts(cuts, job.cuts ?? []) ? "生成成片" : "生成成片（有未生成的修改）"}
@@ -1448,7 +1586,7 @@ export function Shell() {
                             onClick={() => {
                               Modal.confirm({
                                 title: "按命中重新生成删除段？",
-                                content: `会覆盖时间轴上改过的区间。画面命中向两侧各扩展 ${padding} 秒。口播只标被引用的那几个字，句尾再留大约一个字。`,
+                                content: `会覆盖时间轴上改过的删除段和遮挡。口播按整句删除；画面命中只遮挡，起止各多盖 ${padding} 秒。`,
                                 okText: "重置",
                                 cancelText: "取消",
                                 onOk: async () => {
@@ -1456,11 +1594,17 @@ export function Shell() {
                                   setEditAction("reset");
                                   const token = ++saveToken.current;
                                   window.clearTimeout(saveTimer.current);
+                                  const maskToken = ++maskSaveToken.current;
+                                  window.clearTimeout(maskSaveTimer.current);
                                   try {
                                     const next = await planEdit(job.id, padding);
                                     if (saveToken.current !== token) return;
+                                    const payload = await getMasks(next.id);
+                                    if (saveToken.current !== token || maskSaveToken.current !== maskToken) return;
                                     setJob(next);
                                     setCuts(next.cuts);
+                                    setMasks(payload.masks);
+                                    setUnlocated(payload.unlocated);
                                     setEditorOn(true);
                                     setSource("media");
                                   } catch (error) {

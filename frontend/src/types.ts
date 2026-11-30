@@ -16,6 +16,44 @@ export interface Finding {
 export interface CutSpan {
   start_sec: number;
   end_sec: number;
+  method_start?: string;
+  method_end?: string;
+  unit_text?: string;
+}
+
+export interface MaskPiece {
+  start_sec: number;
+  end_sec: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export type MaskStyle = "mosaic" | "blur" | "sticker";
+
+export interface Mask {
+  id: string;
+  enabled: boolean;
+  manual: boolean;
+  style: MaskStyle;
+  sticker: string | null;
+  text: string;
+  category: string;
+  method: string;
+  pieces: MaskPiece[];
+}
+
+export interface Unlocated {
+  text: string;
+  category: string;
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface MasksPayload {
+  masks: Mask[];
+  unlocated: Unlocated[];
 }
 
 export interface Job {
@@ -45,6 +83,7 @@ export interface Job {
   cuts: CutSpan[];
   edit_rendered: boolean;
   has_edit_plan: boolean;
+  mask_count: number;
   created_at: string;
   updated_at: string;
   finished_at: string | null;

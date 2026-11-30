@@ -1,5 +1,5 @@
 import { Spin } from "antd";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import videojs from "video.js";
 import "video.js/dist/video-js.css";
 import zhCN from "video.js/dist/lang/zh-CN.json";
@@ -8,6 +8,7 @@ videojs.addLanguage("zh-CN", zhCN);
 
 export type PlayerControls = {
   seek: (seconds: number, options?: { play?: boolean }) => void;
+  element: HTMLVideoElement | null;
 };
 
 export function VideoPane({
@@ -15,6 +16,7 @@ export function VideoPane({
   mimeType,
   emptyText,
   loading = false,
+  overlay = null,
   onReady,
   onTime,
 }: {
@@ -22,6 +24,7 @@ export function VideoPane({
   mimeType: string;
   emptyText: string;
   loading?: boolean;
+  overlay?: ReactNode;
   onReady: (player: PlayerControls) => void;
   onTime?: (seconds: number, playing: boolean) => void;
 }) {
@@ -48,6 +51,7 @@ export function VideoPane({
     player.on("timeupdate", notify);
     player.on("seeked", notify);
     onReadyRef.current({
+      element,
       seek: (seconds, options) => {
         player.currentTime(Math.max(0, seconds));
         if (options?.play === false) {
@@ -59,7 +63,7 @@ export function VideoPane({
       },
     });
     return () => {
-      onReadyRef.current({ seek: () => undefined });
+      onReadyRef.current({ element: null, seek: () => undefined });
       player.dispose();
       host.replaceChildren();
     };
@@ -84,5 +88,10 @@ export function VideoPane({
       </div>
     );
   }
-  return <div className="video-shell" ref={hostRef} />;
+  return (
+    <div className="video-wrap">
+      <div className="video-shell" ref={hostRef} />
+      {overlay}
+    </div>
+  );
 }
