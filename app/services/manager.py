@@ -34,8 +34,17 @@ from app.core.relay import (
     usable_api_key,
 )
 from app.logging_setup import redact
-from app.core.editor import cuttable_findings, detect_silences, draft_cuts, normalize_cuts, render_clean_video
-from app.core.ffmpeg import FFmpegError, extract_strip, probe_video, transcode_preview, window_can_play
+from app.core.editor import cuttable_findings, keeps_for, normalize_cuts, plan_speech_cuts, render_clean_video
+from app.core.ffmpeg import (
+    FFmpegError,
+    extract_strip,
+    probe_frame_times,
+    probe_video,
+    transcode_preview,
+    window_can_play,
+)
+from app.core.sentences import build_units
+from app.core.speech_bounds import load_envelope
 from app.core.pipeline import JobCancelled, Progress, drop_retried_reviews, run_pipeline, run_selected_frames
 from app.core.speech import NoAudio, SpeechProgress, judge_transcript, run_speech
 from app.core.transcript import dump_sentences, load_sentences
@@ -183,7 +192,15 @@ def _load_edit_plan(raw) -> dict | None:
             end = float(item["end_sec"])
         except (KeyError, TypeError, ValueError):
             continue
-        cuts.append({"start_sec": start, "end_sec": end})
+        cuts.append(
+            {
+                "start_sec": start,
+                "end_sec": end,
+                "method_start": _plan_text(item, "method_start"),
+                "method_end": _plan_text(item, "method_end"),
+                "unit_text": _plan_text(item, "unit_text"),
+            }
+        )
     try:
         padding = float(data.get("padding_sec") or 0)
     except (TypeError, ValueError):
@@ -201,10 +218,59 @@ def _plan_rendered(plan: dict | None) -> bool:
     return bool(plan and plan.get("rendered"))
 
 
-def _plan_payload(padding_sec: float, cuts: list[tuple[float, float]], *, rendered: bool) -> dict:
+def _plan_text(item: dict, key: str) -> str:
+    value = item.get(key, "")
+    return value if isinstance(value, str) else ""
+
+
+def _cut_dict(
+    start: float,
+    end: float,
+    method_start: str = "manual",
+    method_end: str = "manual",
+    unit_text: str = "",
+) -> dict:
+    return {
+        "start_sec": start,
+        "end_sec": end,
+        "method_start": method_start,
+        "method_end": method_end,
+        "unit_text": unit_text,
+    }
+
+
+def _cuts_keeping_methods(cuts: list[tuple[float, float]], previous: list[dict]) -> list[dict]:
+    saved: list[dict] = []
+    for start, end in cuts:
+        match = None
+        for item in previous:
+            try:
+                old_start = float(item["start_sec"])
+                old_end = float(item["end_sec"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if abs(old_start - start) <= 0.001 and abs(old_end - end) <= 0.001:
+                match = item
+                break
+        if match is None:
+            saved.append(_cut_dict(start, end))
+            continue
+        saved.append(
+            _cut_dict(
+                start,
+                end,
+                _plan_text(match, "method_start"),
+                _plan_text(match, "method_end"),
+                _plan_text(match, "unit_text"),
+            )
+        )
+    return saved
+
+
+def _plan_payload(padding_sec: float, cuts: list[dict], *, rendered: bool) -> dict:
     return {
         "padding_sec": padding_sec,
-        "cuts": [{"start_sec": start, "end_sec": end} for start, end in cuts],
+        "cuts": cuts,
         "rendered": rendered,
     }
 
@@ -332,7 +398,16 @@ class JobState:
             output_ready=output_ready,
             preview_status=preview_status,
             preview_hint=_preview_hint(preview_status),
-            cuts=[CutSpan(start_sec=item["start_sec"], end_sec=item["end_sec"]) for item in _plan_cuts(self.edit_plan)],
+            cuts=[
+                CutSpan(
+                    start_sec=item["start_sec"],
+                    end_sec=item["end_sec"],
+                    method_start=_plan_text(item, "method_start"),
+                    method_end=_plan_text(item, "method_end"),
+                    unit_text=_plan_text(item, "unit_text"),
+                )
+                for item in _plan_cuts(self.edit_plan)
+            ],
             edit_rendered=_plan_rendered(self.edit_plan),
             has_edit_plan=self.edit_plan is not None,
             created_at=self.created_at,
@@ -1881,14 +1956,23 @@ class JobManager:
             raise RuntimeError("没有命中区间，无需剪辑")
         probe = await probe_video(source)
         duration = probe.duration or state.duration_sec or 0
-        silences = await detect_silences(source)
-        cuts, keeps = draft_cuts(duration, usable, padding_sec, silences)
+        frame_times = await probe_frame_times(source, probe.start_time)
+        units = build_units(load_sentences(state.speech_transcript))
+        has_speech = any(item.source == "口播" for item in usable)
+        envelope = await load_envelope(source) if (has_speech and probe.has_audio) else None
+        planned = plan_speech_cuts(duration, usable, units, envelope, frame_times)
         await self.ensure_strip(job_id, source)
+        cuts = [
+            _cut_dict(item.start_sec, item.end_sec, item.method_start, item.method_end, item.unit_text)
+            for item in planned
+        ]
         state.edit_plan = _plan_payload(padding_sec, cuts, rendered=False)
-        if keeps:
-            state.message = f"已生成剪辑方案，共 {len(cuts)} 段待删除"
-        else:
+        if not planned:
+            state.message = "没有口播命中。画面命中不再剪掉，可以在时间轴上手动添加删除段。"
+        elif not keeps_for(duration, [(item.start_sec, item.end_sec) for item in planned]):
             state.message = "删除段盖住了整段视频。选中一段后，用起点、终点或 0.1 秒按钮把边缘往里收，留下要保留的画面。"
+        else:
+            state.message = f"已生成剪辑方案，共 {len(planned)} 段待删除"
         state.touch()
         await self.db.upsert_job(state.to_row())
         self._publish(state)
@@ -1911,7 +1995,8 @@ class JobManager:
             [(item.start_sec, item.end_sec) for item in spans],
             require_keep=False,
         )
-        state.edit_plan = _plan_payload(padding, cuts, rendered=False)
+        previous = _plan_cuts(state.edit_plan)
+        state.edit_plan = _plan_payload(padding, _cuts_keeping_methods(cuts, previous), rendered=False)
         state.message = f"已保存剪辑方案，共 {len(cuts)} 段待删除"
         state.touch()
         await self.db.upsert_job(state.to_row())
@@ -1932,9 +2017,14 @@ class JobManager:
         if not cuts:
             raise RuntimeError("没有要删除的区间，无需剪辑")
         output = video_dir(state.id) / "clean.mp4"
-        await render_clean_video(source, output, keeps, probe)
+        frame_times = await probe_frame_times(source, probe.start_time)
+        await render_clean_video(source, output, keeps, probe, frame_times)
         padding = float(plan.get("padding_sec") or 0)
-        state.edit_plan = _plan_payload(padding, cuts, rendered=True)
+        state.edit_plan = _plan_payload(
+            padding,
+            _cuts_keeping_methods(cuts, list(plan.get("cuts") or [])),
+            rendered=True,
+        )
         state.output_path = str(output)
         state.message = f"已生成剪辑视频，保留 {len(keeps)} 段"
         state.touch()

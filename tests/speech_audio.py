@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
+import wave
+from pathlib import Path
+
+from app.core.transcript import SpeechSentence, SpeechWord
+
+# 与 sentences._MARK 同一套标点：这些字不单独占一个词。
+_MARK = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()【】\[\]…·「」『』《》]")
+
 
 def synth_speech(
     layout: list[tuple[str, float]],
@@ -59,3 +70,70 @@ def synth_speech(
     audio = np.clip(audio, -1.0, 1.0)
     pcm = (audio * 32767).astype("<i2").tobytes()
     return pcm, bounds
+
+
+def make_sentence(text: str, start: float, per_char: float = 0.2) -> SpeechSentence:
+    words: list[SpeechWord] = []
+    cursor = start
+    for char in text:
+        if _MARK.fullmatch(char):
+            continue
+        words.append(SpeechWord(text=char, start_sec=cursor, end_sec=cursor + per_char))
+        cursor += per_char
+    end = words[-1].end_sec if words else start
+    return SpeechSentence(text=text, start_sec=start, end_sec=end, words=words)
+
+
+def write_wav(path: Path, pcm: bytes, sr: int = 16000) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sr)
+        handle.writeframes(pcm)
+
+
+def make_speech_video(
+    path: Path,
+    layout: list[tuple[str, float]],
+    *,
+    music: bool = True,
+    sr: int = 16000,
+) -> list[tuple[float, float]]:
+    """用合成口播和灰色画面做成 mp4。返回每句真实起止。"""
+    pcm, bounds = synth_speech(layout, music=music, sr=sr)
+    wav = path.with_suffix(".wav")
+    write_wav(wav, pcm, sr)
+    duration = len(pcm) / 2 / sr
+    binary = shutil.which("ffmpeg")
+    if binary is None:
+        raise RuntimeError("没有 ffmpeg")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            binary,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=gray:s=320x240:r=30:d={duration:.6f}",
+            "-i",
+            str(wav),
+            "-t",
+            f"{duration:.6f}",
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(path),
+        ],
+        check=True,
+    )
+    wav.unlink(missing_ok=True)
+    return bounds

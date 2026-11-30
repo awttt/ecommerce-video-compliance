@@ -201,6 +201,9 @@ class RunConfig(BaseModel):
 class CutSpan(BaseModel):
     start_sec: float = Field(ge=0)
     end_sec: float = Field(ge=0)
+    method_start: str = ""
+    method_end: str = ""
+    unit_text: str = Field(default="", max_length=400)
 
 
 class ModelStat(BaseModel):

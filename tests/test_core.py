@@ -13,7 +13,7 @@ from app.core.deepseek import (
     speech_request_timeout,
 )
 
-from app.core.editor import EditorError, _parse_silences, draft_cuts, normalize_cuts, plan_cuts
+from app.core.editor import EditorError, normalize_cuts, plan_speech_cuts
 from app.core.parsing import parse_frame_result
 from app.core.pipeline import drop_retried_reviews, manual_review_hit, wait_while_paused
 from app.core.prompts import SPEECH_SYSTEM_PROMPT, SYSTEM_PROMPT, speech_system_prompt, visual_system_prompt
@@ -350,23 +350,6 @@ def test_aggregate_keeps_picture_and_speech_apart():
     assert {item.source for item in findings} == {"画面", "口播"}
 
 
-def _speech(start: float, end: float, sentence_end: float | None = None, next_start: float | None = None) -> Finding:
-    return Finding(
-        time_range="00:00-00:01",
-        category="价格",
-        source="口播",
-        text="这款只要九十九元",
-        position="口播内容",
-        confidence="确定",
-        reason="口播中明确提及价格",
-        start_sec=start,
-        end_sec=end,
-        sentence_start=start,
-        sentence_end=sentence_end if sentence_end is not None else end,
-        next_start=next_start,
-    )
-
-
 def test_failed_frames_stay_in_the_export_and_out_of_the_cut():
     hits = [
         manual_review_hit(0, 1, "模型没有返回可解析的 JSON"),
@@ -392,62 +375,9 @@ def test_failed_frames_stay_in_the_export_and_out_of_the_cut():
     assert exported["时间点"]
     assert "JSON" in exported["判定理由"]
     assert findings[1].start_sec == 1
-    cuts, _keeps = plan_cuts(10, findings, padding=0.5)
-    assert cuts == [(3.5, 5.5)]
-    with pytest.raises(EditorError, match="没有命中区间"):
-        plan_cuts(10, findings[:2], padding=0)
+    assert plan_speech_cuts(10, findings, [], None, []) == []
     kept = drop_retried_reviews(findings[:2], [1], fps=1, duration=10)
     assert [(item.start_sec, item.end_sec) for item in kept] == [(1.0, 2.0)]
-
-
-def test_plan_cuts_removes_hit_range_with_padding():
-    finding = Finding(
-        time_range="00:02-00:04",
-        category="价格",
-        text="¥199",
-        position="画面右下角价格贴纸",
-        confidence="确定",
-        reason="带货币符号且位于商品旁价格标签",
-        start_sec=2,
-        end_sec=4,
-    )
-    cuts, keeps = plan_cuts(10, [finding], padding=0.5)
-    assert cuts == [(1.5, 4.5)]
-    assert keeps == [(0.0, 1.5), (4.5, 10)]
-
-
-def test_speech_cut_follows_the_quoted_words_and_one_character_of_tail():
-    # 引用停在 3.6，整句从 2.0 到 4.0。删除段贴着引用，句尾多一个字，不扩到整句。
-    finding = _speech(3.6, 3.6, sentence_end=4.0, next_start=4.8)
-    finding = finding.model_copy(update={"sentence_start": 2.0})
-    cuts, keeps = plan_cuts(10, [finding], padding=0.2)
-    assert cuts[0][0] == pytest.approx(3.55, abs=0.02)
-    assert cuts[0][1] == pytest.approx(3.86, abs=0.02)
-    assert cuts[0][1] < 4.0
-    assert keeps[0][0] == 0
-    assert keeps[-1][1] == 10
-
-
-def test_picture_padding_does_not_stretch_the_spoken_quote():
-    finding = _speech(3.0, 3.4, sentence_end=9.0, next_start=8.0)
-    finding = finding.model_copy(update={"sentence_start": 0.2})
-    cuts, _keeps = plan_cuts(10, [finding], padding=2.0)
-    assert cuts[0][0] == pytest.approx(2.95, abs=0.02)
-    assert cuts[0][1] == pytest.approx(3.66, abs=0.02)
-
-
-def test_speech_cut_follows_the_pause_when_timestamps_overlap_one_character():
-    # 识别把下一句的起点标进了 A 的最后一个字，真正的停顿在 4.22。
-    finding = _speech(2.0, 4.0, next_start=4.10)
-    cuts, _keeps = plan_cuts(10, [finding], padding=0.2, silences=[(4.22, 4.55)])
-    assert cuts[0][1] >= 4.22
-    assert cuts[0][1] <= 4.56
-
-
-def test_speech_cut_crosses_a_touching_timestamp_by_about_one_character():
-    finding = _speech(2.0, 4.0, next_start=4.08)
-    cuts, _keeps = plan_cuts(10, [finding], padding=0.0)
-    assert 4.18 <= cuts[0][1] <= 4.40
 
 
 def test_normalize_cuts_keeps_several_separate_ranges():
@@ -468,44 +398,12 @@ def test_normalize_cuts_drops_slivers_merges_overlaps_and_swaps_ends():
     assert keeps == [(0.0, 2.5), (4.0, 10.0)]
 
 
-def test_speech_plan_uses_the_quoted_span_when_the_sentence_covers_the_video():
-    intro = _speech(5.31, 6.44, sentence_end=14.08, next_start=14.08).model_copy(update={"sentence_start": 0.0})
-    ending = _speech(14.09, 16.2, sentence_end=21.84).model_copy(
-        update={"sentence_start": 14.08, "text": "品牌是某某官方正品"}
-    )
-    cuts, keeps = plan_cuts(21.84, [intro, ending], padding=0.2)
-    assert cuts[0][0] == pytest.approx(5.26, abs=0.02)
-    assert cuts[0][1] == pytest.approx(6.70, abs=0.02)
-    assert cuts[1][0] == pytest.approx(14.04, abs=0.02)
-    assert cuts[1][1] == pytest.approx(16.46, abs=0.02)
-    assert keeps[0] == (0.0, round(cuts[0][0], 3))
-    assert keeps[-1][1] == 21.84
-    draft, draft_keeps = draft_cuts(21.84, [intro, ending], padding=0.2)
-    assert draft_keeps
-    assert draft[0][0] > 5
-
-
-def test_draft_cuts_returns_a_plan_when_the_quote_covers_the_video():
-    finding = _speech(0.0, 21.84)
-    with pytest.raises(EditorError, match="没有可保留的画面"):
-        plan_cuts(21.84, [finding], padding=0)
-    cuts, keeps = draft_cuts(21.84, [finding], padding=0)
-    assert keeps == []
-    assert cuts[0][0] == 0
-    assert cuts[-1][1] == 21.84
-
-
 def test_normalize_cuts_rejects_a_fully_removed_video_and_allows_an_empty_plan():
     with pytest.raises(EditorError):
         normalize_cuts(10, [(0, 10)])
     cuts, keeps = normalize_cuts(10, [])
     assert cuts == []
     assert keeps == [(0.0, 10.0)]
-
-
-def test_parse_silences_pairs_start_and_end():
-    text = "[silencedetect @ 0x1] silence_start: 1.5\n[silencedetect @ 0x1] silence_end: 1.8 | silence_duration: 0.3\n"
-    assert _parse_silences(text) == [(1.5, 1.8)]
 
 
 def test_custom_rules_filter_hits_and_keep_the_guessing_ban():

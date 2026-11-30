@@ -2,28 +2,12 @@
 
 from __future__ import annotations
 
-import re
-
 import pytest
 
 from app.core.sentences import build_units, fallback_unit, units_for_finding
 from app.core.transcript import SpeechSentence, SpeechWord
 from app.schemas import Finding
-
-# 与 sentences._MARK 同一套标点：这些字不单独占一个词。
-_MARK = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()【】\[\]…·「」『』《》]")
-
-
-def make_sentence(text: str, start: float, per_char: float = 0.2) -> SpeechSentence:
-    words: list[SpeechWord] = []
-    cursor = start
-    for char in text:
-        if _MARK.fullmatch(char):
-            continue
-        words.append(SpeechWord(text=char, start_sec=cursor, end_sec=cursor + per_char))
-        cursor += per_char
-    end = words[-1].end_sec if words else start
-    return SpeechSentence(text=text, start_sec=start, end_sec=end, words=words)
+from tests.speech_audio import make_sentence
 
 
 def _finding(**overrides) -> Finding:

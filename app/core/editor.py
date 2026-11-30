@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
+import statistics
+from bisect import bisect_left
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.ffmpeg import (
@@ -20,20 +22,11 @@ from app.core.ffmpeg import (
     spawn_process,
     thread_args,
 )
+from app.core.sentences import SpeechUnit, fallback_unit, units_for_finding
+from app.core.speech_bounds import Envelope, end_boundary, snap_to_frame, start_boundary
 from app.schemas import Finding, is_manual_review
 
 log = logging.getLogger(__name__)
-
-# 口播识别的句尾经常停在最后一个字还没说完的地方。向后多切大约一个字，
-# 但有下一句、并且中间有停顿时，切在停顿上，不切进下一句的起音。
-_SPEECH_TAIL = 0.26
-_SPEECH_LEAD = 0.05
-_ONSET_GUARD = 0.04
-_GAP_TRUST = 0.12
-_SILENCE_LOOKAHEAD = 0.55
-_SHORT_SILENCE = 0.5
-_SILENCE_START = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
-_SILENCE_END = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
 
 
 class EditorError(RuntimeError):
@@ -42,6 +35,15 @@ class EditorError(RuntimeError):
 
 _MIN_CUT = 0.05
 _MAX_CUTS = 200
+
+
+@dataclass
+class PlannedCut:
+    start_sec: float
+    end_sec: float
+    method_start: str
+    method_end: str
+    unit_text: str
 
 
 def merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -108,175 +110,161 @@ def cuttable_findings(findings: list[Finding]) -> list[Finding]:
     return [item for item in findings if not is_manual_review(item.category)]
 
 
-def plan_cuts(
+def plan_speech_cuts(
     duration: float,
     findings: list[Finding],
-    padding: float,
-    min_keep: float = 0.12,
-    silences: list[tuple[float, float]] | None = None,
-) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-    """返回 (要删掉的区间, 要保留的区间)。
-
-    画面命中向两侧加同样的边距。口播只切被引用的那几个字，句尾再吃掉大约一个字，
-    字后面有停顿时则切在停顿上，避免把上一句的最后一个字留在下一句开头。
-    """
-    cuts = _planned_cuts(duration, findings, padding, silences)
-    keeps = keeps_for(duration, cuts, min_keep)
-    if not keeps:
-        raise EditorError("命中区间覆盖了整个视频，没有可保留的画面")
-    return cuts, keeps
-
-
-def draft_cuts(
-    duration: float,
-    findings: list[Finding],
-    padding: float,
-    silences: list[tuple[float, float]] | None = None,
-) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-    """时间轴上的初始删除段。整段都被盖住时也返回，方便把边缘往里拖。"""
-    cuts = _planned_cuts(duration, findings, padding, silences)
-    return normalize_cuts(duration, cuts, require_keep=False)
-
-
-def _planned_cuts(
-    duration: float,
-    findings: list[Finding],
-    padding: float,
-    silences: list[tuple[float, float]] | None,
-) -> list[tuple[float, float]]:
-    if duration <= 0:
-        raise EditorError("视频时长无效，无法剪辑")
-    usable = cuttable_findings(findings)
-    if not usable:
-        raise EditorError("没有命中区间，无需剪辑")
-    pauses = sorted(silences or [])
-    cuts: list[tuple[float, float]] = []
-    for item in usable:
-        window = _speech_window(item, padding, duration, pauses) if item.source == "口播" else _picture_window(item, padding, duration)
-        if window is not None:
-            cuts.append(window)
-    return merge_intervals(cuts)
-
-
-def _picture_window(item: Finding, padding: float, duration: float) -> tuple[float, float] | None:
-    start = max(0.0, item.start_sec - max(padding, 0.0))
-    end = min(duration, item.end_sec + max(padding, 0.0))
-    if end - start <= 0.01:
-        return None
-    return start, end
-
-
-def _speech_window(
-    item: Finding,
-    padding: float,
-    duration: float,
-    silences: list[tuple[float, float]],
-) -> tuple[float, float] | None:
-    """删除段只用引用原文的起止。整句时间留给界面提示，不参与这里。"""
-    start = item.start_sec
-    end = item.end_sec
-    lead = min(max(padding, 0.0), _SPEECH_LEAD)
-    cut_start = max(0.0, start - lead)
-    cut_end = _speech_end(end, item.next_start, duration, silences)
-    if cut_end - cut_start <= 0.01:
-        return None
-    return cut_start, cut_end
-
-
-def _speech_end(
-    end: float,
-    next_start: float | None,
-    duration: float,
-    silences: list[tuple[float, float]],
-) -> float:
-    tail = _SPEECH_TAIL
-    pause = _pause_after(end, next_start, silences)
-    if pause is not None:
-        silence_start, silence_end = pause
-        cut = silence_end if silence_end - silence_start <= _SHORT_SILENCE else silence_start + 0.04
-        if next_start is not None and next_start + 1e-3 >= silence_start:
-            cut = min(cut, max(end, next_start - _ONSET_GUARD))
-        return min(duration, max(end, cut))
-    cut = end + tail
-    if next_start is not None and next_start > end + _GAP_TRUST:
-        cut = min(cut, next_start - _ONSET_GUARD)
-    return min(duration, max(end, cut))
-
-
-def _pause_after(
-    end: float,
-    next_start: float | None,
-    silences: list[tuple[float, float]],
-) -> tuple[float, float] | None:
-    horizon = end + _SILENCE_LOOKAHEAD
-    for start, stop in silences:
-        if stop < end - 0.02:
+    units: list[SpeechUnit],
+    envelope: Envelope | None,
+    frame_times: list[float],
+) -> list[PlannedCut]:
+    """口播命中删掉所在的整句。画面命中不产生删除段。"""
+    speech = [item for item in cuttable_findings(findings) if item.source == "口播"]
+    chosen: dict[int, SpeechUnit] = {}
+    extra: list[SpeechUnit] = []
+    for finding in speech:
+        hit = units_for_finding(finding, units) if units else []
+        if hit:
+            for unit in hit:
+                chosen[unit.index] = unit
+        else:
+            extra.append(fallback_unit(finding))
+    groups: list[list[SpeechUnit]] = []
+    current: list[SpeechUnit] = []
+    for index in sorted(chosen):
+        unit = chosen[index]
+        if current and unit.index != current[-1].index + 1:
+            groups.append(current)
+            current = []
+        current.append(unit)
+    if current:
+        groups.append(current)
+    groups.extend([unit] for unit in extra)
+    planned: list[PlannedCut] = []
+    for group in groups:
+        first, last = group[0], group[-1]
+        opening = start_boundary(envelope, first.start_sec, first.prev_end)
+        closing = end_boundary(envelope, last.end_sec, last.next_start, duration)
+        start = min(max(snap_to_frame(opening, frame_times), 0.0), duration)
+        end = min(max(snap_to_frame(closing, frame_times), 0.0), duration)
+        method_start = opening.method
+        method_end = closing.method
+        if end - start < _MIN_CUT:
+            start, end = first.start_sec, last.end_sec
+            method_start = "timestamp"
+            method_end = "timestamp"
+        planned.append(
+            PlannedCut(
+                start_sec=start,
+                end_sec=end,
+                method_start=method_start,
+                method_end=method_end,
+                unit_text="".join(unit.text for unit in group)[:200],
+            )
+        )
+    planned.sort(key=lambda item: item.start_sec)
+    merged: list[PlannedCut] = []
+    for item in planned:
+        if merged and item.start_sec <= merged[-1].end_sec + 1e-3:
+            previous = merged[-1]
+            merged[-1] = PlannedCut(
+                start_sec=previous.start_sec,
+                end_sec=max(previous.end_sec, item.end_sec),
+                method_start=previous.method_start,
+                method_end=item.method_end,
+                unit_text=previous.unit_text + item.unit_text,
+            )
             continue
-        if start > horizon:
-            break
-        if start < end - 0.08:
-            continue
-        if next_start is not None and next_start > end + _GAP_TRUST and start > next_start - 0.02:
-            continue
-        if stop >= end - 0.02:
-            return start, stop
-    return None
-
-
-def _parse_silences(text: str) -> list[tuple[float, float]]:
-    starts = [float(item) for item in _SILENCE_START.findall(text)]
-    ends = [float(item) for item in _SILENCE_END.findall(text)]
-    pairs: list[tuple[float, float]] = []
-    for index, start in enumerate(starts):
-        if index >= len(ends):
-            break
-        stop = ends[index]
-        if stop > start:
-            pairs.append((start, stop))
-    return pairs
-
-
-async def detect_silences(source: Path) -> list[tuple[float, float]]:
-    """找出句间停顿。失败时返回空列表，剪辑改用句尾补偿。"""
-    try:
-        binary = resolve_bin("ffmpeg")
-    except FFmpegError:
-        return []
-    cmd = [
-        binary,
-        "-hide_banner",
-        "-nostats",
-        *thread_args(),
-        "-i",
-        str(source),
-        "-af",
-        "silencedetect=noise=-32dB:d=0.05",
-        "-f",
-        "null",
-        *thread_args(),
-        "-",
+        merged.append(item)
+    rounded = [
+        PlannedCut(
+            start_sec=round(item.start_sec, 3),
+            end_sec=round(item.end_sec, 3),
+            method_start=item.method_start,
+            method_end=item.method_end,
+            unit_text=item.unit_text,
+        )
+        for item in merged
     ]
-    try:
-        async with ffmpeg_slot():
-            proc = await spawn_process(*cmd, stdout=asyncio.subprocess.DEVNULL)
-            _, stderr = await proc.communicate()
-    except OSError:
-        log.warning("silence detect failed to start")
-        return []
-    return _parse_silences(decode_bytes(stderr))
+    if len(rounded) > _MAX_CUTS:
+        raise EditorError("删除段不能超过 200 条")
+    return rounded
 
 
-def _filter_graph(keeps: list[tuple[float, float]], has_audio: bool) -> str:
+def snap_seconds(sec: float, frame_times: list[float], duration: float) -> float:
+    """手改的秒数吸附到最近的帧起点。0 和片尾保持原样。frame_times 为空时原样返回。"""
+    if not frame_times or sec <= 0 or sec >= duration:
+        return sec
+    at = bisect_left(frame_times, sec)
+    near = frame_times[max(0, at - 1) : at + 1]
+    if not near:
+        return sec
+    return min(near, key=lambda item: (abs(item - sec), item))
+
+
+def _half_frame(frame_times: list[float]) -> float:
+    if len(frame_times) < 2:
+        return 0.5 / 30
+    gaps = [frame_times[index + 1] - frame_times[index] for index in range(len(frame_times) - 1)]
+    return 0.5 * statistics.median(gaps)
+
+
+def _video_start(sec: float, frame_times: list[float], half: float) -> float:
+    """保留段起点换成视频 trim。正好落在帧上时等于该帧再往前半帧。"""
+    later = [item for item in frame_times if item >= sec - 1e-4]
+    if not later:
+        return sec - half
+    return later[0] - half
+
+
+def _video_end(sec: float, frame_times: list[float], half: float) -> float:
+    """保留段终点换成视频 trim。正好落在帧上时等于该帧再往前半帧。"""
+    earlier = [item for item in frame_times if item < sec - 1e-4]
+    if not earlier:
+        return sec - half
+    return earlier[-1] + half
+
+
+def _filter_graph(
+    keeps: list[tuple[float, float]],
+    has_audio: bool,
+    *,
+    start_time: float,
+    frame_times: list[float],
+    duration: float,
+) -> str:
+    half = _half_frame(frame_times)
     parts: list[str] = []
     video_labels: list[str] = []
     audio_labels: list[str] = []
     for index, (start, end) in enumerate(keeps):
-        parts.append(f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS[v{index}]")
+        # 视频按保留段原来的起止决定哪一帧还在段内。先吸附再减半帧时，
+        # 毫秒取整会把刚好落在段内的边界帧排除。
+        video_start = start
+        video_end = end
+        start = snap_seconds(start, frame_times, duration)
+        end = snap_seconds(end, frame_times, duration)
+        video = f"[0:v]trim"
+        video_bits: list[str] = []
+        if video_start > 0:
+            video_bits.append(f"start={_video_start(video_start, frame_times, half) + start_time:.6f}")
+        if video_end < duration:
+            video_bits.append(f"end={_video_end(video_end, frame_times, half) + start_time:.6f}")
+        if video_bits:
+            video += "=" + ":".join(video_bits)
+        video += f",setpts=PTS-STARTPTS[v{index}]"
+        parts.append(video)
         video_labels.append(f"[v{index}]")
         if has_audio:
-            parts.append(
-                f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[a{index}]"
+            audio = (
+                f"[0:a]atrim=start={start + start_time:.6f}:end={end + start_time:.6f},"
+                "asetpts=PTS-STARTPTS"
             )
+            if start > 0:
+                audio += ",afade=t=in:st=0:d=0.008"
+            if end < duration:
+                audio += f",afade=t=out:st={end - start - 0.008:.6f}:d=0.008"
+            audio += f"[a{index}]"
+            parts.append(audio)
             audio_labels.append(f"[a{index}]")
     if has_audio:
         paired = "".join(video + audio for video, audio in zip(video_labels, audio_labels))
@@ -291,14 +279,31 @@ async def render_clean_video(
     output: Path,
     keeps: list[tuple[float, float]],
     probe: VideoProbe,
+    frame_times: list[float],
 ) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        await _render(source, output, keeps, has_audio=probe.has_audio)
+        await _render(
+            source,
+            output,
+            keeps,
+            has_audio=probe.has_audio,
+            start_time=probe.start_time,
+            frame_times=frame_times,
+            duration=probe.duration,
+        )
     except FFmpegError:
         if not probe.has_audio:
             raise
-        await _render(source, output, keeps, has_audio=False)
+        await _render(
+            source,
+            output,
+            keeps,
+            has_audio=False,
+            start_time=probe.start_time,
+            frame_times=frame_times,
+            duration=probe.duration,
+        )
 
 
 async def _render(
@@ -307,8 +312,17 @@ async def _render(
     keeps: list[tuple[float, float]],
     *,
     has_audio: bool,
+    start_time: float,
+    frame_times: list[float],
+    duration: float,
 ) -> None:
-    graph = _filter_graph(keeps, has_audio)
+    graph = _filter_graph(
+        keeps,
+        has_audio,
+        start_time=start_time,
+        frame_times=frame_times,
+        duration=duration,
+    )
     cmd = [
         resolve_bin("ffmpeg"),
         "-hide_banner",

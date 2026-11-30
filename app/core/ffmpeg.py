@@ -243,6 +243,7 @@ class VideoProbe:
         codec: str = "",
         pix_fmt: str = "",
         profile: str = "",
+        start_time: float = 0.0,
     ):
         self.duration = duration
         self.has_video = has_video
@@ -253,6 +254,7 @@ class VideoProbe:
         self.codec = codec
         self.pix_fmt = pix_fmt
         self.profile = profile
+        self.start_time = start_time
 
 
 def _parse_rate(value: object) -> float:
@@ -325,7 +327,74 @@ async def probe_video(path: Path) -> VideoProbe:
     codec = str(video.get("codec_name") or "") if video else ""
     pix_fmt = str(video.get("pix_fmt") or "") if video else ""
     profile = str(video.get("profile") or "") if video else ""
-    return VideoProbe(duration, video is not None, audio, width, height, fps, codec, pix_fmt, profile)
+    start_time = 0.0
+    raw_start = (payload.get("format") or {}).get("start_time")
+    if raw_start not in (None, ""):
+        try:
+            start_time = float(raw_start)
+        except (TypeError, ValueError):
+            start_time = 0.0
+    return VideoProbe(
+        duration,
+        video is not None,
+        audio,
+        width,
+        height,
+        fps,
+        codec,
+        pix_fmt,
+        profile,
+        start_time,
+    )
+
+
+async def probe_frame_times(path: Path, start_time: float = 0.0) -> list[float]:
+    """视频每一帧的开始时间，相对片头（已减去 start_time），升序去重。失败返回空列表。"""
+    try:
+        binary = resolve_bin("ffprobe")
+    except FFmpegError:
+        log.warning("读取帧时间失败")
+        return []
+    cmd = [
+        binary,
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "packet=pts_time",
+        "-of",
+        "csv=p=0",
+        str(path),
+    ]
+    try:
+        code, text = await _run(cmd)
+    except FFmpegError:
+        log.warning("读取帧时间失败")
+        return []
+    if code != 0:
+        log.warning("读取帧时间失败")
+        return []
+    times: list[float] = []
+    for line in text.splitlines():
+        raw = line.strip()
+        if not raw or raw.upper() == "N/A":
+            continue
+        try:
+            times.append(float(raw) - start_time)
+        except ValueError:
+            continue
+    if not times:
+        log.warning("读取帧时间失败")
+        return []
+    times.sort()
+    deduped: list[float] = []
+    for value in times:
+        rounded = round(value, 6)
+        if deduped and abs(rounded - deduped[-1]) < 1e-4:
+            continue
+        deduped.append(rounded)
+    return deduped
 
 
 # 窗口只稳定画出这几种。其余的 MP4 往往有声音、画面是黑的。

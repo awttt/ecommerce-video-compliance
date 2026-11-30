@@ -256,6 +256,7 @@ def test_upload_mock_pipeline_export_and_cleanup(tmp_path: Path, monkeypatch):
         assert planned.json()["cuts"]
         assert not output.exists()
         assert "整句" not in planned.json()["message"]
+        assert "已生成剪辑方案" in planned.json()["message"]
 
         strip = client.get(f"/api/jobs/{body['id']}/strip/0")
         assert strip.status_code == 200, strip.text
@@ -269,14 +270,16 @@ def test_upload_mock_pipeline_export_and_cleanup(tmp_path: Path, monkeypatch):
             json={"cuts": [{"start_sec": 1.0, "end_sec": 0.4}]},
         )
         assert saved.status_code == 200, saved.text
-        assert saved.json()["cuts"] == [{"start_sec": 0.4, "end_sec": 1.0}]
+        assert [(item["start_sec"], item["end_sec"]) for item in saved.json()["cuts"]] == [(0.4, 1.0)]
+        assert saved.json()["cuts"][0]["method_start"] == "manual"
         assert saved.json()["edit_rendered"] is False
         assert not output.exists()
 
         rendered = client.post(f"/api/jobs/{body['id']}/cut/render")
         assert rendered.status_code == 200, rendered.text
         assert rendered.json()["edit_rendered"] is True
-        assert rendered.json()["cuts"] == [{"start_sec": 0.4, "end_sec": 1.0}]
+        assert [(item["start_sec"], item["end_sec"]) for item in rendered.json()["cuts"]] == [(0.4, 1.0)]
+        assert rendered.json()["cuts"][0]["method_start"] == "manual"
         assert output.is_file()
         assert 1.1 < probe_duration(output) < 1.8
 
