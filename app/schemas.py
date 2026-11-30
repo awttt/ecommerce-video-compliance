@@ -209,6 +209,46 @@ class CutSpan(BaseModel):
     unit_text: str = Field(default="", max_length=400)
 
 
+class MaskPieceIn(BaseModel):
+    start_sec: float = Field(ge=0)
+    end_sec: float = Field(ge=0)
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
+    w: float = Field(gt=0, le=1)
+    h: float = Field(gt=0, le=1)
+
+
+class MaskIn(BaseModel):
+    id: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    enabled: bool = True
+    manual: bool = False
+    style: Literal["mosaic", "blur", "sticker"] = "mosaic"
+    sticker: str | None = Field(default=None, pattern=r"^(builtin:(gray|black|white)|[0-9a-f]{40})$")
+    text: str = Field(default="", max_length=80)
+    category: str = Field(default="", max_length=20)
+    method: str = Field(default="manual", max_length=20)
+    pieces: list[MaskPieceIn] = Field(default_factory=list, max_length=300)
+
+    @model_validator(mode="after")
+    def _sticker_needs_id(self):
+        if self.style == "sticker" and not self.sticker:
+            raise ValueError("贴纸样式要选一张贴纸")
+        return self
+
+
+class MasksUpdate(BaseModel):
+    masks: list[MaskIn] = Field(default_factory=list, max_length=200)
+
+
+class MasksPublic(BaseModel):
+    masks: list[MaskIn] = Field(default_factory=list)
+    unlocated: list[dict] = Field(default_factory=list)
+
+
+class StickerPublic(BaseModel):
+    id: str
+
+
 class ModelStat(BaseModel):
     """本机请求计数。logical 按逻辑单元去重；timeout 含在 failed 里。"""
 
@@ -247,6 +287,7 @@ class JobPublic(BaseModel):
     cuts: list[CutSpan] = Field(default_factory=list)
     edit_rendered: bool = False
     has_edit_plan: bool = False
+    mask_count: int = 0
     created_at: str
     updated_at: str
     finished_at: str | None = None

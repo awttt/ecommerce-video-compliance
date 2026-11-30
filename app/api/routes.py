@@ -37,6 +37,9 @@ from app.schemas import (
     RechargeOrders,
     CutsUpdate,
     JobPublic,
+    MasksPublic,
+    MasksUpdate,
+    StickerPublic,
     MAX_CONCURRENCY,
     SettingPublic,
     SettingUpdate,
@@ -647,6 +650,57 @@ async def render_edit(job_id: str) -> JobPublic:
 @router.post("/jobs/{job_id}/cut", response_model=JobPublic, response_model_by_alias=True, dependencies=[Depends(require_login)])
 async def cut_job(job_id: str, body: CutRequest) -> JobPublic:
     return await _edit_public(job_id, lambda: get_manager().cut(job_id, body.padding_sec))
+
+
+_STICKER_LIMIT = 2 * 1024 * 1024
+
+
+@router.get("/jobs/{job_id}/masks", response_model=MasksPublic, dependencies=[Depends(require_login)])
+async def get_masks(job_id: str) -> MasksPublic:
+    _check_id(job_id)
+    try:
+        return await get_manager().get_masks(job_id)
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail="任务不存在") from exc
+
+
+@router.put("/jobs/{job_id}/masks", response_model=MasksPublic, dependencies=[Depends(require_login)])
+async def update_masks(job_id: str, body: MasksUpdate) -> MasksPublic:
+    _check_id(job_id)
+    try:
+        return await get_manager().save_masks(job_id, body.masks)
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail="任务不存在") from exc
+    except (EditorError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="贴纸不存在") from exc
+
+
+@router.post("/stickers", response_model=StickerPublic, dependencies=[Depends(require_login)])
+async def upload_sticker(file: UploadFile = File(...)) -> StickerPublic:
+    data = await file.read(_STICKER_LIMIT + 1)
+    if len(data) > _STICKER_LIMIT:
+        raise HTTPException(status_code=400, detail="贴纸不能超过 2MB")
+    try:
+        sticker_id = get_manager().add_sticker(data)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return StickerPublic(id=sticker_id)
+
+
+@router.get("/stickers", response_model=list[StickerPublic], dependencies=[Depends(require_login)])
+async def list_stickers() -> list[StickerPublic]:
+    return [StickerPublic(id=item) for item in get_manager().list_stickers()]
+
+
+@router.get("/stickers/{sticker_id}", dependencies=[Depends(require_login)])
+async def get_sticker(sticker_id: str) -> FileResponse:
+    try:
+        path = get_manager().sticker_path(sticker_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="贴纸不存在") from exc
+    return FileResponse(path, media_type="image/png")
 
 
 class OpenDirRequest(BaseModel):

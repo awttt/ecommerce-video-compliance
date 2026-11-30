@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -11,7 +12,7 @@ import shutil
 import signal
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,6 +36,7 @@ from app.core.relay import (
 )
 from app.logging_setup import redact
 from app.core.editor import cuttable_findings, keeps_for, normalize_cuts, plan_speech_cuts, render_clean_video
+from app.core.mask_track import build_track
 from app.core.ffmpeg import (
     FFmpegError,
     extract_strip,
@@ -62,7 +64,7 @@ from app.core.tencent_asr import (
 from app.core.timeutil import utcnow
 from app.db import Database
 from app.exporting import BatchExportJob, batch_export_file, export_file, write_batch_xlsx, write_json, write_xlsx
-from app.paths import audio_dir, data_dir, exports_dir, frames_dir, video_dir
+from app.paths import audio_dir, data_dir, exports_dir, frames_dir, stickers_dir, video_dir
 from app.schemas import (
     FAULT_FIELDS,
     TEST_ACCOUNT_EMAIL,
@@ -71,6 +73,8 @@ from app.schemas import (
     AccountAction,
     AccountOptions,
     CutSpan,
+    MaskIn,
+    MasksPublic,
     RechargeInfo,
     RechargeMethod,
     RechargeOrder,
@@ -205,7 +209,13 @@ def _load_edit_plan(raw) -> dict | None:
         padding = float(data.get("padding_sec") or 0)
     except (TypeError, ValueError):
         padding = 0.0
-    return {"padding_sec": padding, "cuts": cuts, "rendered": bool(data.get("rendered"))}
+    return {
+        "padding_sec": padding,
+        "cuts": cuts,
+        "rendered": bool(data.get("rendered")),
+        "masks": _valid_masks(data.get("masks")),
+        "unlocated": _valid_unlocated(data.get("unlocated")),
+    }
 
 
 def _plan_cuts(plan: dict | None) -> list[dict[str, float]]:
@@ -267,12 +277,104 @@ def _cuts_keeping_methods(cuts: list[tuple[float, float]], previous: list[dict])
     return saved
 
 
-def _plan_payload(padding_sec: float, cuts: list[dict], *, rendered: bool) -> dict:
+def _valid_masks(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    masks: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            masks.append(MaskIn.model_validate(item).model_dump())
+        except Exception:
+            log.warning("剪辑方案里的遮挡无效，已跳过")
+    return masks
+
+
+def _valid_unlocated(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def _plan_masks(plan: dict | None) -> list[dict]:
+    if not plan:
+        return []
+    masks = plan.get("masks")
+    return list(masks) if isinstance(masks, list) else []
+
+
+def _plan_unlocated(plan: dict | None) -> list[dict]:
+    if not plan:
+        return []
+    items = plan.get("unlocated")
+    return list(items) if isinstance(items, list) else []
+
+
+def _plan_payload(
+    padding_sec: float,
+    cuts: list[dict],
+    *,
+    rendered: bool,
+    masks: list[dict],
+    unlocated: list[dict],
+) -> dict:
     return {
         "padding_sec": padding_sec,
         "cuts": cuts,
         "rendered": rendered,
+        "masks": masks,
+        "unlocated": unlocated,
     }
+
+
+_STICKER_ID = re.compile(r"^[0-9a-f]{40}$")
+_STICKER_BYTES = 2 * 1024 * 1024
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _normalize_mask_pieces(pieces, duration: float):
+    cleaned = []
+    for piece in pieces:
+        start = min(max(0.0, float(piece.start_sec)), duration)
+        end = min(max(0.0, float(piece.end_sec)), duration)
+        if end <= start:
+            continue
+        x = min(max(0.0, float(piece.x)), 1.0)
+        y = min(max(0.0, float(piece.y)), 1.0)
+        width = float(piece.w)
+        height = float(piece.h)
+        if x + width > 1:
+            width = 1.0 - x
+        if y + height > 1:
+            height = 1.0 - y
+        if width < 0.002 or height < 0.002:
+            continue
+        cleaned.append(
+            piece.model_copy(
+                update={"start_sec": start, "end_sec": end, "x": x, "y": y, "w": width, "h": height}
+            )
+        )
+    cleaned.sort(key=lambda item: (item.start_sec, item.end_sec))
+    normalized = []
+    for piece in cleaned:
+        if normalized and piece.start_sec < normalized[-1].end_sec:
+            piece = piece.model_copy(update={"start_sec": normalized[-1].end_sec})
+        if piece.end_sec <= piece.start_sec:
+            continue
+        normalized.append(piece)
+    return normalized
+
+
+def _check_sticker_image(data: bytes) -> None:
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    if image is None or int(image.shape[0]) > 4096 or int(image.shape[1]) > 4096:
+        raise RuntimeError("贴纸图片无法读取")
 
 
 @dataclass
@@ -410,6 +512,7 @@ class JobState:
             ],
             edit_rendered=_plan_rendered(self.edit_plan),
             has_edit_plan=self.edit_plan is not None,
+            mask_count=sum(1 for item in _plan_masks(self.edit_plan) if item.get("enabled", True)),
             created_at=self.created_at,
             updated_at=self.updated_at,
             finished_at=self.finished_at,
@@ -1966,13 +2069,57 @@ class JobManager:
             _cut_dict(item.start_sec, item.end_sec, item.method_start, item.method_end, item.unit_text)
             for item in planned
         ]
-        state.edit_plan = _plan_payload(padding_sec, cuts, rendered=False)
-        if not planned:
-            state.message = "没有口播命中。画面命中不再剪掉，可以在时间轴上手动添加删除段。"
-        elif not keeps_for(duration, [(item.start_sec, item.end_sec) for item in planned]):
+        margin = min(max(padding_sec, 0.0), 0.5)
+        masks: list[dict] = []
+        unlocated: list[dict] = []
+        pictures = [item for item in usable if item.source == "画面"]
+        for number, finding in enumerate(pictures, start=1):
+            track = await build_track(
+                source,
+                finding,
+                probe=probe,
+                frame_times=frame_times,
+                sample_fps=state.fps,
+                margin_sec=margin,
+            )
+            if track is None:
+                unlocated.append(
+                    {
+                        "text": finding.text,
+                        "category": finding.category,
+                        "start_sec": finding.start_sec,
+                        "end_sec": finding.end_sec,
+                    }
+                )
+                continue
+            masks.append(
+                {
+                    "id": f"m{number}",
+                    "enabled": True,
+                    "manual": False,
+                    "style": "mosaic",
+                    "sticker": None,
+                    "text": finding.text,
+                    "category": finding.category,
+                    "method": track.method,
+                    "pieces": [asdict(piece) for piece in track.pieces],
+                }
+            )
+        state.edit_plan = _plan_payload(
+            padding_sec,
+            cuts,
+            rendered=False,
+            masks=masks,
+            unlocated=unlocated,
+        )
+        if planned and not keeps_for(duration, [(item.start_sec, item.end_sec) for item in planned]):
             state.message = "删除段盖住了整段视频。选中一段后，用起点、终点或 0.1 秒按钮把边缘往里收，留下要保留的画面。"
+        elif planned or masks:
+            state.message = f"已生成剪辑方案：删除 {len(cuts)} 段，遮挡 {len(masks)} 处"
+            if unlocated:
+                state.message += f"，{len(unlocated)} 处画面命中没有位置，需要手动框选"
         else:
-            state.message = f"已生成剪辑方案，共 {len(planned)} 段待删除"
+            state.message = "没有口播命中，画面命中也没有位置。可以在时间轴上手动添加删除段，或在画面上手动框选遮挡。"
         state.touch()
         await self.db.upsert_job(state.to_row())
         self._publish(state)
@@ -1996,7 +2143,13 @@ class JobManager:
             require_keep=False,
         )
         previous = _plan_cuts(state.edit_plan)
-        state.edit_plan = _plan_payload(padding, _cuts_keeping_methods(cuts, previous), rendered=False)
+        state.edit_plan = _plan_payload(
+            padding,
+            _cuts_keeping_methods(cuts, previous),
+            rendered=False,
+            masks=_plan_masks(state.edit_plan),
+            unlocated=_plan_unlocated(state.edit_plan),
+        )
         state.message = f"已保存剪辑方案，共 {len(cuts)} 段待删除"
         state.touch()
         await self.db.upsert_job(state.to_row())
@@ -2014,23 +2167,115 @@ class JobManager:
             duration,
             [(float(item["start_sec"]), float(item["end_sec"])) for item in plan["cuts"]],
         )
-        if not cuts:
-            raise RuntimeError("没有要删除的区间，无需剪辑")
+        enabled_masks = [
+            item for item in _plan_masks(plan) if item.get("enabled", True) and item.get("pieces")
+        ]
+        if not cuts and not enabled_masks:
+            raise RuntimeError("没有要删除的区间，也没有要遮挡的位置")
+        sticker_paths: dict[str, Path] = {}
+        for mask in enabled_masks:
+            sticker = str(mask.get("sticker") or "")
+            if mask.get("style") == "sticker" and _STICKER_ID.fullmatch(sticker):
+                path = stickers_dir() / f"{sticker}.png"
+                if not path.is_file():
+                    raise RuntimeError("贴纸文件不存在，请重新上传")
+                sticker_paths[sticker] = path
         output = video_dir(state.id) / "clean.mp4"
         frame_times = await probe_frame_times(source, probe.start_time)
-        await render_clean_video(source, output, keeps, probe, frame_times)
+        await render_clean_video(
+            source,
+            output,
+            keeps,
+            probe,
+            frame_times,
+            masks=enabled_masks,
+            sticker_paths=sticker_paths,
+        )
         padding = float(plan.get("padding_sec") or 0)
         state.edit_plan = _plan_payload(
             padding,
             _cuts_keeping_methods(cuts, list(plan.get("cuts") or [])),
             rendered=True,
+            masks=_plan_masks(plan),
+            unlocated=_plan_unlocated(plan),
         )
         state.output_path = str(output)
-        state.message = f"已生成剪辑视频，保留 {len(keeps)} 段"
+        state.message = f"已生成剪辑视频，保留 {len(keeps)} 段，遮挡 {len(enabled_masks)} 处"
         state.touch()
         await self.db.upsert_job(state.to_row())
         self._publish(state)
         return state
+
+    async def get_masks(self, job_id: str) -> MasksPublic:
+        state = await self.get(job_id)
+        if state.status != "done" or not state.edit_plan:
+            return MasksPublic()
+        return MasksPublic(
+            masks=[MaskIn.model_validate(item) for item in _plan_masks(state.edit_plan)],
+            unlocated=_plan_unlocated(state.edit_plan),
+        )
+
+    async def save_masks(self, job_id: str, masks: list[MaskIn]) -> MasksPublic:
+        state, source = await self._editable(job_id)
+        duration = state.duration_sec or 0
+        if duration <= 0:
+            probe = await probe_video(source)
+            duration = probe.duration or 0
+        if state.edit_plan is None:
+            state.edit_plan = _plan_payload(0.2, [], rendered=False, masks=[], unlocated=[])
+        stored: list[dict] = []
+        for mask in masks:
+            sticker = mask.sticker or ""
+            if _STICKER_ID.fullmatch(sticker) and not (stickers_dir() / f"{sticker}.png").is_file():
+                raise RuntimeError("贴纸文件不存在，请重新上传")
+            pieces = _normalize_mask_pieces(mask.pieces, duration)
+            if not pieces:
+                continue
+            stored.append(mask.model_copy(update={"pieces": pieces}).model_dump())
+        state.edit_plan = _plan_payload(
+            float(state.edit_plan.get("padding_sec") or 0),
+            _plan_cuts(state.edit_plan),
+            rendered=False,
+            masks=stored,
+            unlocated=_plan_unlocated(state.edit_plan),
+        )
+        enabled = sum(1 for item in stored if item.get("enabled", True))
+        state.message = f"已保存遮挡，共 {enabled} 处"
+        state.touch()
+        await self.db.upsert_job(state.to_row())
+        self._publish(state)
+        return MasksPublic(
+            masks=[MaskIn.model_validate(item) for item in stored],
+            unlocated=_plan_unlocated(state.edit_plan),
+        )
+
+    def add_sticker(self, data: bytes) -> str:
+        if len(data) > _STICKER_BYTES:
+            raise RuntimeError("贴纸不能超过 2MB")
+        if not data.startswith(_PNG_MAGIC):
+            raise RuntimeError("贴纸只支持 PNG")
+        _check_sticker_image(data)
+        digest = hashlib.sha1(data).hexdigest()
+        path = stickers_dir() / f"{digest}.png"
+        if not path.is_file():
+            path.write_bytes(data)
+        return digest
+
+    def list_stickers(self) -> list[str]:
+        found: list[tuple[float, str]] = []
+        for path in stickers_dir().glob("*.png"):
+            if _STICKER_ID.fullmatch(path.stem):
+                found.append((path.stat().st_mtime, path.stem))
+        found.sort(key=lambda item: item[0], reverse=True)
+        return [stem for _, stem in found]
+
+    def sticker_path(self, sticker_id: str) -> Path:
+        if not _STICKER_ID.fullmatch(sticker_id or ""):
+            raise FileNotFoundError
+        path = stickers_dir() / f"{sticker_id}.png"
+        if not path.is_file():
+            raise FileNotFoundError
+        return path
 
     async def cut(self, job_id: str, padding_sec: float) -> JobState:
         await self.plan_edit(job_id, padding_sec)

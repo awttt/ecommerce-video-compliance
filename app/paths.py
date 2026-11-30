@@ -85,6 +85,12 @@ def logs_dir() -> Path:
     return path
 
 
+def stickers_dir() -> Path:
+    path = data_dir() / "stickers"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def is_inside(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())

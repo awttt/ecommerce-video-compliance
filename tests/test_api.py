@@ -254,9 +254,47 @@ def test_upload_mock_pipeline_export_and_cleanup(tmp_path: Path, monkeypatch):
         assert planned.json()["has_edit_plan"] is True
         assert planned.json()["edit_rendered"] is False
         assert planned.json()["cuts"]
+        assert planned.json()["mask_count"] >= 1
         assert not output.exists()
         assert "整句" not in planned.json()["message"]
         assert "已生成剪辑方案" in planned.json()["message"]
+        assert "遮挡" in planned.json()["message"]
+
+        masks = client.get(f"/api/jobs/{body['id']}/masks")
+        assert masks.status_code == 200, masks.text
+        assert masks.json()["masks"]
+        assert masks.json()["masks"][0]["method"] == "model_only"
+        overlapped = client.put(
+            f"/api/jobs/{body['id']}/masks",
+            json={
+                "masks": [
+                    {
+                        "id": "hand",
+                        "pieces": [
+                            {"start_sec": 0.2, "end_sec": 1.0, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2},
+                            {"start_sec": 0.5, "end_sec": 1.4, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2},
+                        ],
+                    }
+                ]
+            },
+        )
+        assert overlapped.status_code == 200, overlapped.text
+        pieces = overlapped.json()["masks"][0]["pieces"]
+        assert len(pieces) == 2
+        assert pieces[0]["end_sec"] <= pieces[1]["start_sec"] + 1e-9
+        missing_sticker = client.put(
+            f"/api/jobs/{body['id']}/masks",
+            json={
+                "masks": [
+                    {
+                        "id": "stick",
+                        "style": "sticker",
+                        "pieces": [{"start_sec": 0.2, "end_sec": 0.8, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}],
+                    }
+                ]
+            },
+        )
+        assert missing_sticker.status_code == 422
 
         strip = client.get(f"/api/jobs/{body['id']}/strip/0")
         assert strip.status_code == 200, strip.text
@@ -289,6 +327,33 @@ def test_upload_mock_pipeline_export_and_cleanup(tmp_path: Path, monkeypatch):
         output = video_dir(body["id"]) / "clean.mp4"
         assert output.is_file()
         assert 0.3 < probe_duration(output) < 2.2
+
+
+def test_sticker_upload_rejects_bad_files_and_serves_png():
+    cv2 = pytest.importorskip("cv2")
+    numpy = pytest.importorskip("numpy")
+    image = numpy.zeros((8, 8, 3), dtype=numpy.uint8)
+    image[:, :] = (0, 0, 255)
+    ok, encoded = cv2.imencode(".png", image)
+    assert ok
+    png = encoded.tobytes()
+    with TestClient(create_app()) as client:
+        sign_in()
+        rejected = client.post("/api/stickers", files={"file": ("a.txt", b"hello", "text/plain")})
+        assert rejected.status_code == 400
+        huge = b"\x89PNG\r\n\x1a\n" + b"0" * (2 * 1024 * 1024)
+        too_big = client.post("/api/stickers", files={"file": ("big.png", huge, "image/png")})
+        assert too_big.status_code == 400
+        uploaded = client.post("/api/stickers", files={"file": ("mark.png", png, "image/png")})
+        assert uploaded.status_code == 200, uploaded.text
+        sticker_id = uploaded.json()["id"]
+        assert len(sticker_id) == 40 and sticker_id == sticker_id.lower()
+        fetched = client.get(f"/api/stickers/{sticker_id}")
+        assert fetched.status_code == 200
+        assert fetched.headers["content-type"].startswith("image/png")
+        assert fetched.content[:8] == b"\x89PNG\r\n\x1a\n"
+        missing = client.get("/api/stickers/..%2F..%2Fapp.db")
+        assert missing.status_code == 404
 
 
 def _clock_job(status: str) -> JobState:

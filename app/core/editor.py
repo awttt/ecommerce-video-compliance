@@ -18,10 +18,13 @@ from app.core.ffmpeg import (
     VideoProbe,
     decode_bytes,
     ffmpeg_slot,
+    filter_script_args,
+    has_filter,
     resolve_bin,
     spawn_process,
     thread_args,
 )
+from app.core.mask_render import build_mask_chain
 from app.core.sentences import SpeechUnit, fallback_unit, units_for_finding
 from app.core.speech_bounds import Envelope, end_boundary, snap_to_frame, start_boundary
 from app.schemas import Finding, is_manual_review
@@ -231,9 +234,25 @@ def _filter_graph(
     start_time: float,
     frame_times: list[float],
     duration: float,
+    display_width: int,
+    display_height: int,
+    masks: list[dict] | tuple = (),
+    sticker_inputs: dict[str, int] | None = None,
+    has_gblur: bool = False,
 ) -> str:
     half = _half_frame(frame_times)
-    parts: list[str] = []
+    mask_parts, label = build_mask_chain(
+        list(masks),
+        display_w=display_width,
+        display_h=display_height,
+        start_time=start_time,
+        half=half,
+        has_gblur=has_gblur,
+        sticker_inputs=sticker_inputs or {},
+    )
+    parts: list[str] = list(mask_parts)
+    if label != "0:v" and len(keeps) > 1:
+        parts.append(f"[{label}]split={len(keeps)}" + "".join(f"[vk{index}]" for index in range(len(keeps))))
     video_labels: list[str] = []
     audio_labels: list[str] = []
     for index, (start, end) in enumerate(keeps):
@@ -243,7 +262,13 @@ def _filter_graph(
         video_end = end
         start = snap_seconds(start, frame_times, duration)
         end = snap_seconds(end, frame_times, duration)
-        video = f"[0:v]trim"
+        if label == "0:v":
+            source_label = "0:v"
+        elif len(keeps) == 1:
+            source_label = label
+        else:
+            source_label = f"vk{index}"
+        video = f"[{source_label}]trim"
         video_bits: list[str] = []
         if video_start > 0:
             video_bits.append(f"start={_video_start(video_start, frame_times, half) + start_time:.6f}")
@@ -280,8 +305,12 @@ async def render_clean_video(
     keeps: list[tuple[float, float]],
     probe: VideoProbe,
     frame_times: list[float],
+    *,
+    masks=(),
+    sticker_paths: dict[str, Path] | None = None,
 ) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
+    blur = await has_filter("gblur")
     try:
         await _render(
             source,
@@ -291,6 +320,11 @@ async def render_clean_video(
             start_time=probe.start_time,
             frame_times=frame_times,
             duration=probe.duration,
+            display_width=probe.display_width,
+            display_height=probe.display_height,
+            masks=masks,
+            sticker_paths=sticker_paths,
+            has_gblur=blur,
         )
     except FFmpegError:
         if not probe.has_audio:
@@ -303,7 +337,32 @@ async def render_clean_video(
             start_time=probe.start_time,
             frame_times=frame_times,
             duration=probe.duration,
+            display_width=probe.display_width,
+            display_height=probe.display_height,
+            masks=masks,
+            sticker_paths=sticker_paths,
+            has_gblur=blur,
         )
+
+
+def _sticker_inputs(masks, sticker_paths: dict[str, Path] | None) -> tuple[dict[str, int], list[Path]]:
+    paths = sticker_paths or {}
+    inputs: dict[str, int] = {}
+    files: list[Path] = []
+    next_index = 1
+    for mask in masks:
+        if not mask.get("enabled", True) or mask.get("style") != "sticker":
+            continue
+        sticker = str(mask.get("sticker") or "")
+        if not sticker or sticker.startswith("builtin:"):
+            continue
+        path = paths.get(sticker)
+        if path is None:
+            continue
+        inputs[str(mask.get("id"))] = next_index
+        files.append(Path(path))
+        next_index += 1
+    return inputs, files
 
 
 async def _render(
@@ -315,14 +374,47 @@ async def _render(
     start_time: float,
     frame_times: list[float],
     duration: float,
+    display_width: int = 0,
+    display_height: int = 0,
+    masks=(),
+    sticker_paths: dict[str, Path] | None = None,
+    has_gblur: bool = False,
 ) -> None:
+    sticker_inputs, sticker_files = _sticker_inputs(masks, sticker_paths)
     graph = _filter_graph(
         keeps,
         has_audio,
         start_time=start_time,
         frame_times=frame_times,
         duration=duration,
+        display_width=display_width,
+        display_height=display_height,
+        masks=list(masks),
+        sticker_inputs=sticker_inputs,
+        has_gblur=has_gblur,
     )
+    script = output.with_suffix(".filter.txt")
+    script.write_text(graph, encoding="utf-8")
+    try:
+        await _encode(
+            source,
+            output,
+            script,
+            has_audio=has_audio,
+            sticker_files=sticker_files,
+        )
+    finally:
+        script.unlink(missing_ok=True)
+
+
+async def _encode(
+    source: Path,
+    output: Path,
+    script: Path,
+    *,
+    has_audio: bool,
+    sticker_files: list[Path],
+) -> None:
     cmd = [
         resolve_bin("ffmpeg"),
         "-hide_banner",
@@ -332,11 +424,16 @@ async def _render(
         *thread_args(),
         "-i",
         str(source),
-        "-filter_complex",
-        graph,
-        "-map",
-        "[outv]",
     ]
+    for path in sticker_files:
+        cmd.extend(["-loop", "1", "-i", str(path)])
+    cmd.extend(
+        [
+            *(await filter_script_args(script)),
+            "-map",
+            "[outv]",
+        ]
+    )
     if has_audio:
         cmd.extend(["-map", "[outa]", "-c:a", "aac"])
     cmd.extend(

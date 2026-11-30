@@ -42,6 +42,8 @@ _PTS_TIME = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 _SCALE_DIVISIBLE: bool | None = None
 _ENCODERS: set[str] | None = None
 _VFR_ARGS: list[str] | None = None
+_FILTERS: set[str] | None = None
+_FILTER_SCRIPT: str | None = None
 
 
 class FFmpegError(RuntimeError):
@@ -213,6 +215,39 @@ async def vfr_args() -> list[str]:
         else:
             _VFR_ARGS = ["-vsync", "vfr"]
     return list(_VFR_ARGS)
+
+
+async def has_filter(name: str) -> bool:
+    """本机 ffmpeg 有没有这个滤镜。结果缓存。"""
+    global _FILTERS
+    if _FILTERS is None:
+        try:
+            code, text = await _run([resolve_bin("ffmpeg"), "-hide_banner", "-filters"])
+        except FFmpegError:
+            code, text = 1, ""
+        found: set[str] = set()
+        if code == 0:
+            for line in text.splitlines():
+                columns = line.split()
+                if len(columns) >= 2:
+                    found.add(columns[1])
+        _FILTERS = found
+    return name in _FILTERS
+
+
+async def filter_script_args(path: Path) -> list[str]:
+    """滤镜图从文件读。老版本用 -filter_complex_script，7.0 以后用 -/filter_complex。结果缓存。"""
+    global _FILTER_SCRIPT
+    if _FILTER_SCRIPT is None:
+        try:
+            code, text = await _run([resolve_bin("ffmpeg"), "-hide_banner", "-h", "full"])
+        except FFmpegError:
+            code, text = 1, ""
+        if code == 0 and "filter_complex_script" in text:
+            _FILTER_SCRIPT = "-filter_complex_script"
+        else:
+            _FILTER_SCRIPT = "-/filter_complex"
+    return [_FILTER_SCRIPT, str(path)]
 
 
 async def scale_filter(max_edge: int) -> str:
