@@ -26,7 +26,7 @@ ecommerce-video-compliance/
 │   │   ├── aggregate.py        # 相邻命中收成时间区间，画面和口播不合并
 │   │   ├── parsing.py          # 丢掉推测和空原文
 │   │   ├── rules.py            # 自定义类别、命中词、忽略词
-│   │   └── editor.py           # 按命中区间剪辑；口播按引用的字和停顿切
+│   │   └── editor.py           # 口播按整句剪，画面命中只遮挡
 │   └── exporting.py
 ├── frontend/                   # React + Ant Design + Video.js
 ├── packaging/evc.spec          # PyInstaller
@@ -292,11 +292,11 @@ FFmpeg 用 `brew install ffmpeg` 即可。从访达打开时，程序会查找 `
 
 打包后的数据和开发时的 `data/` 分开。要重新登录。默认仍听 `127.0.0.1:8765`，这个端口被占用时窗口会马上退出，日志在 `~/Library/Application Support/EcommerceVideoCompliance/logs/`。发给别人的应用没有开发者签名，对方的 Mac 可能拒绝打开。
 
-## 剪辑预留
+## 剪辑
 
-`app/core/editor.py` 的 `plan_cuts` 和 `render_clean_video` 是「一键生成无违规视频」的入口。画面命中向两侧加边距。口播只切被引用的那几个字：句尾再覆盖大约一个字的尾音；这几个字后面有停顿时，切在停顿上，避免把上一句的最后一个字留在下一句开头。整句时间不放进删除段。然后用 FFmpeg 把剩下的画面和音轨重新编码拼接。
+口播命中会把说出这句话的整句删掉。画面命中不剪掉，只在画面上打码，可以选马赛克、模糊或贴纸。暂停后可以拖动遮挡框，也可以新建一块手动遮挡。没有自动位置的画面命中，要在对应时间手动框选。时间轴上标着「边界需确认」的删除段，建议先播放听一下再生成成片。遮挡余量只让打码在出现和消失时多盖一会儿，不会把口播多剪掉。生成成片时先打码，再把要删的句子剪掉并拼回去。
 
-检测完成后点「剪辑」，会按上面的规则把删除段摆到时间轴上，这一步不编码。先点选一段，再用「设为起点」「设为终点」或 0.1 秒按钮微调；放大后也可以拖把手。点「生成成片」才重新编码。预览可以听原片、循环这一段，或按保留段跳过。接口是 `POST /api/jobs/{id}/edit/plan`、`PUT /api/jobs/{id}/cuts`、`POST /api/jobs/{id}/cut/render` 和 `GET /api/jobs/{id}/strip/{index}`。`POST /api/jobs/{id}/cut` 仍会按边距直接出片。一次上传多个视频用 `POST /api/jobs/batch`，排队识别，同一时间只处理一个。
+检测完成后点「剪辑」，删除段和遮挡会出现在时间轴和画面上，这一步不编码。先点选一段，再用「设为起点」「设为终点」或 0.1 秒按钮微调；放大后也可以拖把手。点「生成成片」才重新编码。预览可以听原片、循环这一段，或按保留段跳过，也可以切到「剪辑结果」看打码。接口是 `POST /api/jobs/{id}/edit/plan`、`PUT /api/jobs/{id}/cuts`、`GET/PUT /api/jobs/{id}/masks`、`POST /api/jobs/{id}/cut/render` 和 `GET /api/jobs/{id}/strip/{index}`。`POST /api/jobs/{id}/cut` 会按当前命中直接出片。一次上传多个视频用 `POST /api/jobs/batch`，排队识别，同一时间只处理一个。
 
 ## 测试
 
