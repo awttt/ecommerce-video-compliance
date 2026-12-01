@@ -16,6 +16,9 @@ declare module "video.js" {
     controls?: boolean;
     preload?: string;
     language?: string;
+    playsinline?: boolean;
+    userActions?: { doubleClick?: boolean };
+    controlBar?: { pictureInPictureToggle?: boolean };
     sources?: { src: string; type?: string }[];
   }
   function videojs(element: HTMLVideoElement, options?: VideoJsOptions): Player;
