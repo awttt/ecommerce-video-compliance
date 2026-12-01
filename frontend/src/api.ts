@@ -33,8 +33,8 @@ export function getSettings(): Promise<Settings> {
   return request<Settings>("/api/settings");
 }
 
-export function getHealth(): Promise<{ ok: boolean; mcp?: boolean }> {
-  return request<{ ok: boolean; mcp?: boolean }>("/api/health");
+export function getHealth(): Promise<{ ok: boolean; mcp?: boolean; desktop?: boolean }> {
+  return request<{ ok: boolean; mcp?: boolean; desktop?: boolean }>("/api/health");
 }
 
 /** 管理控制台在另一个本机端口，地址由后端给。 */
@@ -140,6 +140,24 @@ export function createJobs(form: FormData): Promise<BatchResult> {
   return request<BatchResult>("/api/jobs/batch", { method: "POST", body: form });
 }
 
+export function takeDroppedPaths(): Promise<{ paths: { path: string; kind: "file" | "dir" }[] }> {
+  return request<{ paths: { path: string; kind: "file" | "dir" }[] }>("/api/system/dropped-paths", { method: "POST" });
+}
+
+export function chooseImportPaths(): Promise<{ files: { path: string; label: string }[]; error: string }> {
+  return request<{ files: { path: string; label: string }[]; error: string }>("/api/system/choose-import", {
+    method: "POST",
+  });
+}
+
+export function importVideos(paths: string[], fps: number, concurrency: number): Promise<BatchResult> {
+  return request<BatchResult>("/api/jobs/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paths, fps, concurrency }),
+  });
+}
+
 export function listJobs(): Promise<Job[]> {
   return request<Job[]>("/api/jobs");
 }
@@ -214,6 +232,10 @@ export function openDir(target: "exports" | "data"): Promise<{ path: string }> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ target }),
   });
+}
+
+export function revealJob(id: string): Promise<{ path: string }> {
+  return request<{ path: string }>(`/api/jobs/${id}/reveal`, { method: "POST" });
 }
 
 export async function downloadExport(id: string, fmt: "json" | "xlsx"): Promise<void> {

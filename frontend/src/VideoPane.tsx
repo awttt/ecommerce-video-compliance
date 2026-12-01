@@ -11,7 +11,9 @@ export type PlayerControls = {
 };
 
 const PLAYBACK_RATES = [2, 1.5, 1.25, 1, 0.75];
-const SEEK_STEP = 5;
+const SEEK_STEP = 0.01;
+const HOLD_SPEEDS = [10, 20, 30, 50];
+const HOLD_SPEED_KEY = "evc-seek-hold-ms";
 const VOLUME_STEP = 0.1;
 const HOLD_MS = 280;
 
@@ -42,6 +44,8 @@ export function VideoPane({
   mimeType,
   emptyText,
   loading = false,
+  pip = false,
+  onTogglePip,
   onReady,
   onTime,
 }: {
@@ -49,6 +53,8 @@ export function VideoPane({
   mimeType: string;
   emptyText: string;
   loading?: boolean;
+  pip?: boolean;
+  onTogglePip?: () => void;
   onReady: (player: PlayerControls) => void;
   onTime?: (seconds: number, playing: boolean) => void;
 }) {
@@ -69,19 +75,28 @@ export function VideoPane({
   const boostRef = useRef(false);
   const scrubRef = useRef(false);
   const suppressClick = useRef(false);
+  const stepTarget = useRef<number | null>(null);
+  const stepHold = useRef<number | null>(null);
+  const stepDir = useRef<number | null>(null);
+  const holdMsRef = useRef(readHoldMs());
   const [snap, setSnap] = useState<Snap>(EMPTY_SNAP);
   const [awake, setAwake] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const [rateOpen, setRateOpen] = useState(false);
+  const [holdOpen, setHoldOpen] = useState(false);
+  const [holdMs, setHoldMsState] = useState(holdMsRef.current);
   const [volOpen, setVolOpen] = useState(false);
   const [boost, setBoost] = useState(false);
   const [boostFrom, setBoostFrom] = useState(1);
   const [scrubbing, setScrubbing] = useState(false);
+  const [stepping, setStepping] = useState(false);
   const [tip, setTip] = useState<{ ratio: number; label: string } | null>(null);
   const rateRef = useRef<HTMLDivElement>(null);
+  const holdRef = useRef<HTMLDivElement>(null);
   onReadyRef.current = onReady;
   onTimeRef.current = onTime;
-  menuOpenRef.current = rateOpen;
+  menuOpenRef.current = rateOpen || holdOpen;
+  holdMsRef.current = holdMs;
   volOpenRef.current = volOpen;
   boostRef.current = boost;
 
@@ -116,6 +131,13 @@ export function VideoPane({
   function togglePlay() {
     const el = videoRef.current;
     if (!el) return;
+    stepTarget.current = null;
+    if (stepHold.current != null) {
+      window.clearInterval(stepHold.current);
+      stepHold.current = null;
+    }
+    stepDir.current = null;
+    setStepping(false);
     if (el.paused) {
       if (el.ended || (Number.isFinite(el.duration) && el.currentTime >= el.duration - 0.05)) el.currentTime = 0;
       void el.play()?.catch(() => undefined);
@@ -128,9 +150,40 @@ export function VideoPane({
   function seekBy(delta: number) {
     const el = videoRef.current;
     if (!el) return;
+    if (!el.paused) el.pause();
     const duration = Number.isFinite(el.duration) ? el.duration : Number.POSITIVE_INFINITY;
-    el.currentTime = Math.min(Math.max(0, (el.currentTime || 0) + delta), duration);
-    flash(delta < 0 ? `快退 ${SEEK_STEP} 秒` : `快进 ${SEEK_STEP} 秒`);
+    const base = stepTarget.current ?? (el.currentTime || 0);
+    const hundredths = Math.round(base * 100) + Math.round(delta * 100);
+    const next = Math.min(Math.max(0, hundredths / 100), duration);
+    stepTarget.current = next;
+    if (Math.abs((el.currentTime || 0) - next) > 0.0001) el.currentTime = next;
+    setStepping(true);
+    wake();
+  }
+
+  function stopStepHold() {
+    if (stepHold.current == null) return;
+    window.clearInterval(stepHold.current);
+    stepHold.current = null;
+  }
+
+  function startStepHold(delta: number) {
+    stopStepHold();
+    stepDir.current = delta;
+    seekBy(delta);
+    stepHold.current = window.setInterval(() => seekBy(delta), holdMsRef.current);
+  }
+
+  function chooseHoldMs(ms: number) {
+    holdMsRef.current = ms;
+    setHoldMsState(ms);
+    try {
+      sessionStorage.setItem(HOLD_SPEED_KEY, String(ms));
+    } catch {
+      // 隐私模式写不进时，这次播放仍然用选中的速度。
+    }
+    setHoldOpen(false);
+    if (stepDir.current != null && stepHold.current != null) startStepHold(stepDir.current);
     wake();
   }
 
@@ -221,6 +274,7 @@ export function VideoPane({
     if (event.key === "Escape") {
       const menuWasOpen = menuOpenRef.current || volOpenRef.current;
       setRateOpen(false);
+      setHoldOpen(false);
       setVolOpen(false);
       if (!menuWasOpen && shellIsFullscreen(shellRef.current)) {
         const doc = document as Document & { webkitExitFullscreen?: () => void };
@@ -238,7 +292,8 @@ export function VideoPane({
     }
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
-      seekBy(event.key === "ArrowLeft" ? -SEEK_STEP : SEEK_STEP);
+      if (event.repeat) return;
+      startStepHold(event.key === "ArrowLeft" ? -SEEK_STEP : SEEK_STEP);
       return;
     }
     if (event.key === "ArrowUp" || event.key === "ArrowDown") {
@@ -386,12 +441,24 @@ export function VideoPane({
       },
     });
     const onKey = (event: KeyboardEvent) => onKeyRef.current(event);
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      if (stepHold.current != null) {
+        window.clearInterval(stepHold.current);
+        stepHold.current = null;
+      }
+      stepDir.current = null;
+      stepTarget.current = null;
+    };
     window.addEventListener("keydown", onKey);
+    window.addEventListener("keyup", onKeyUp);
     return () => {
       dead = true;
       if (hideTimer.current != null) window.clearTimeout(hideTimer.current);
       if (holdTimer.current != null) window.clearTimeout(holdTimer.current);
+      if (stepHold.current != null) window.clearInterval(stepHold.current);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKeyUp);
       document.removeEventListener("fullscreenchange", sync);
       document.removeEventListener("webkitfullscreenchange", sync);
       onReadyRef.current({ seek: () => undefined });
@@ -410,15 +477,17 @@ export function VideoPane({
   }, []);
 
   useEffect(() => {
-    if (!rateOpen) return undefined;
+    if (!rateOpen && !holdOpen) return undefined;
     const onDown = (event: PointerEvent) => {
       const target = event.target;
-      if (target instanceof Node && rateRef.current?.contains(target)) return;
+      if (!(target instanceof Node)) return;
+      if (rateRef.current?.contains(target) || holdRef.current?.contains(target)) return;
       setRateOpen(false);
+      setHoldOpen(false);
     };
     window.addEventListener("pointerdown", onDown);
     return () => window.removeEventListener("pointerdown", onDown);
-  }, [rateOpen]);
+  }, [rateOpen, holdOpen]);
 
   if (!mediaUrl) {
     return (
@@ -509,7 +578,7 @@ export function VideoPane({
             togglePlay();
           }}
         />
-        {snap.paused && ready ? (
+        {snap.paused && ready && !stepping ? (
           <span className="vp-center" aria-hidden="true">
             <Glyph name="play" size={28} />
           </span>
@@ -525,7 +594,9 @@ export function VideoPane({
             2.0x 快进中
           </span>
         ) : null}
-        {snap.paused && ready ? <span className="vp-hint">空格 播放暂停 · 左右 5 秒 · 上下 音量 · H 全屏 · 长按 2 倍</span> : null}
+        {snap.paused && ready && !stepping ? (
+          <span className="vp-hint">空格 播放暂停 · 左右 0.01 秒 · 上下 音量 · H 全屏 · 长按 2 倍</span>
+        ) : null}
         <div
           className={`vp-progress${scrubbing ? " is-scrubbing" : ""}`}
           role="slider"
@@ -587,6 +658,7 @@ export function VideoPane({
               aria-haspopup="menu"
               aria-expanded={rateOpen}
               onClick={() => {
+                setHoldOpen(false);
                 setRateOpen((open) => !open);
                 wake();
               }}
@@ -604,6 +676,37 @@ export function VideoPane({
                     onClick={() => setRate(rate)}
                   >
                     {rateText(rate)}x
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+          <div className="vp-rate" ref={holdRef}>
+            <button
+              type="button"
+              className={`vp-rate-btn${holdMs !== 10 ? " is-on" : ""}`}
+              aria-haspopup="menu"
+              aria-expanded={holdOpen}
+              aria-label="逐帧速度"
+              onClick={() => {
+                setRateOpen(false);
+                setHoldOpen((open) => !open);
+                wake();
+              }}
+            >
+              {holdMs}ms
+            </button>
+            {holdOpen ? (
+              <div className="vp-menu" role="menu" aria-label="按住左右键时每一格的间隔">
+                {HOLD_SPEEDS.map((ms) => (
+                  <button
+                    key={ms}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={holdMs === ms}
+                    onClick={() => chooseHoldMs(ms)}
+                  >
+                    {ms} 毫秒
                   </button>
                 ))}
               </div>
@@ -652,8 +755,16 @@ export function VideoPane({
               </div>
             ) : null}
           </div>
-          <button type="button" className="vp-btn" aria-label={snap.fullscreen ? "退出全屏" : "全屏"} onClick={toggleFullscreen}>
-            <Glyph name={snap.fullscreen ? "exit" : "full"} />
+          <button
+            type="button"
+            className="vp-btn"
+            aria-label={pip ? "收起画中画" : "画中画"}
+            onClick={(event) => {
+              event.stopPropagation();
+              onTogglePip?.();
+            }}
+          >
+            <Glyph name={pip ? "pip-exit" : "pip"} />
           </button>
         </div>
       </div>
@@ -731,12 +842,22 @@ function rateText(rate: number): string {
   return fixed.endsWith("0") ? rate.toFixed(1) : fixed;
 }
 
+function readHoldMs(): number {
+  try {
+    const raw = Number(sessionStorage.getItem(HOLD_SPEED_KEY));
+    if (HOLD_SPEEDS.includes(raw)) return raw;
+  } catch {
+    // 读不到时用默认的 10 毫秒。
+  }
+  return 10;
+}
+
 function rateButtonLabel(rate: number): string {
   if (Math.abs(rate - 1) < 0.01) return "倍速";
   return `${rateText(rate)}x`;
 }
 
-function Glyph({ name, size = 18 }: { name: "play" | "pause" | "volume" | "low" | "muted" | "full" | "exit" | "forward"; size?: number }) {
+function Glyph({ name, size = 18 }: { name: "play" | "pause" | "volume" | "low" | "muted" | "full" | "exit" | "forward" | "pip" | "pip-exit"; size?: number }) {
   if (name === "play") {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
@@ -755,6 +876,17 @@ function Glyph({ name, size = 18 }: { name: "play" | "pause" | "volume" | "low" 
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
         <path d="M4 6.5v11l7-5.5-7-5.5zm9 0v11l7-5.5-7-5.5z" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (name === "pip" || name === "pip-exit") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="3.5" y="5" width="17" height="14" rx="2" fill="none" stroke="currentColor" strokeWidth="1.8" />
+        <rect x="12" y="12" width="7" height="5.2" rx="1" fill="currentColor" />
+        {name === "pip-exit" ? (
+          <path d="M8.2 10.2L5 7m0 0h3.2M5 7v3.2" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+        ) : null}
       </svg>
     );
   }

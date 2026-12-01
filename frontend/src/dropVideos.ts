@@ -19,9 +19,16 @@ const MAX_DEPTH = 32;
 const SKIP_DIRS = new Set(["__MACOSX"]);
 
 export type PickedVideo = {
-  file: File;
+  file?: File;
   /** 列表里显示的名字。文件夹里的视频带相对路径，避免不同目录的同名文件看起来一样。 */
   label: string;
+  /** 导入时的原文件。历史记录用它打开原来的文件夹。 */
+  originPath?: string;
+};
+
+export type NativeDrop = {
+  path: string;
+  kind: "file" | "dir";
 };
 
 export type DropEntry = {
@@ -41,7 +48,58 @@ export function isVideoName(name: string): boolean {
 }
 
 export function pickedKey(item: PickedVideo): string {
-  return `${item.label}\0${item.file.size}\0${item.file.lastModified}`;
+  if (item.file) return `${item.label}\0${item.file.size}\0${item.file.lastModified}`;
+  return `${item.label}\0${item.originPath || ""}`;
+}
+
+function baseName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
+}
+
+/** 把桌面拖放记下的原路径配到每一条视频上。文件夹用「文件夹名/相对路径」拼接。 */
+export function assignOrigins(items: { label: string; name: string }[], drops: NativeDrop[]): string[] {
+  const usedFiles = new Set<number>();
+  return items.map((item) => {
+    const fileIndex = drops.findIndex((drop, index) => {
+      return !usedFiles.has(index) && drop.kind === "file" && baseName(drop.path) === item.name;
+    });
+    if (fileIndex >= 0) {
+      usedFiles.add(fileIndex);
+      return drops[fileIndex].path;
+    }
+    const label = item.label.replace(/^[/\\]+/, "");
+    const directories = drops.filter((drop) => drop.kind === "dir");
+    for (const drop of directories) {
+      const dirName = baseName(drop.path);
+      if (label === dirName) return drop.path.replace(/[\\/]+$/, "");
+      if (label.startsWith(`${dirName}/`) || label.startsWith(`${dirName}\\`)) {
+        const rest = label.slice(dirName.length).replace(/^[/\\]+/, "");
+        const root = drop.path.replace(/[\\/]+$/, "");
+        return rest ? `${root}/${rest}` : root;
+      }
+    }
+    // 文件夹拖进来时，列表里有时只剩文件名。只有一个文件夹才按这个名字接上。
+    if (directories.length === 1 && label) {
+      const root = directories[0].path.replace(/[\\/]+$/, "");
+      return `${root}/${label}`;
+    }
+    return "";
+  });
+}
+
+export function fillMissingOrigins(items: PickedVideo[], drops: NativeDrop[]): PickedVideo[] {
+  const missing = items.flatMap((item, index) => (item.originPath ? [] : [{ item, index }]));
+  const assigned = assignOrigins(
+    missing.map(({ item }) => ({ label: item.label, name: item.file?.name || baseName(item.label) })),
+    drops,
+  );
+  const next = items.slice();
+  missing.forEach(({ index }, offset) => {
+    if (assigned[offset]) next[index] = { ...next[index], originPath: assigned[offset] };
+  });
+  return next;
 }
 
 export function mergePicked(current: PickedVideo[], incoming: PickedVideo[], limit = MAX_PICKED) {

@@ -53,6 +53,7 @@ from app.core.tencent_asr import (
 from app.core.timeutil import utcnow
 from app.db import Database
 from app.exporting import BatchExportJob, batch_export_file, export_file, write_batch_xlsx, write_json, write_xlsx
+from app.core.origin import is_app_copy
 from app.paths import audio_dir, data_dir, exports_dir, frames_dir, video_dir
 from app.schemas import (
     FAULT_FIELDS,
@@ -261,6 +262,7 @@ class JobState:
     preview_cancel: asyncio.Event = field(default_factory=asyncio.Event)
     preview_task: asyncio.Task | None = None
     preview_proc: asyncio.subprocess.Process | None = None
+    origin_path: str = ""
 
     def touch(self) -> None:
         self.updated_at = utcnow()
@@ -300,6 +302,7 @@ class JobState:
             "paused_total_sec": self.paused_total_sec,
             "hold_sec": self.hold_sec,
             "paused_at": self.paused_at,
+            "origin_path": self.origin_path,
         }
 
     def to_public(self, include_findings: bool = True) -> JobPublic:
@@ -473,6 +476,7 @@ def _state_from_row(row, findings: list[Finding]) -> JobState:
         paused_total_sec=float(_cell(row, "paused_total_sec", 0) or 0),
         hold_sec=float(_cell(row, "hold_sec", 0) or 0),
         paused_at=_cell(row, "paused_at", None) or None,
+        origin_path=str(_cell(row, "origin_path", "") or ""),
         findings=findings,
         failed_indexes=_failed_indexes(_cell(row, "failed_frames_json", "[]")),
     )
@@ -796,6 +800,7 @@ class JobManager:
         concurrency: int | None = None,
         mock: bool | None = None,
         asr: bool | None = None,
+        origin_path: str | None = None,
     ) -> JobState:
         self.ensure_logged_in()
         if not source.is_file():
@@ -825,10 +830,20 @@ class JobManager:
             "tencent_region": FIXED_TENCENT_REGION,
             "rules": self._rules().model_dump(),
         }
+        chosen_id = job_id or uuid.uuid4().hex
+        origin = (origin_path or "").strip()
+        if origin and not Path(origin).is_file():
+            origin = ""
+        elif not origin and source.is_file() and not is_app_copy(source, chosen_id):
+            try:
+                origin = str(source.resolve())
+            except OSError:
+                origin = str(source)
         state = JobState(
-            id=job_id or uuid.uuid4().hex,
+            id=chosen_id,
             filename=filename,
             source_path=str(source),
+            origin_path=origin,
             status="queued",
             stage="queued",
             message="排队中",

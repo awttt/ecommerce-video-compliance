@@ -117,6 +117,7 @@ _JOB_FIELDS = (
     "paused_total_sec",
     "hold_sec",
     "paused_at",
+    "origin_path",
 )
 
 
@@ -159,6 +160,7 @@ class Database:
         await self._add_column("jobs", "speech_transcript_json", "TEXT NOT NULL DEFAULT '[]'")
         await self._add_column("jobs", "speech_judge", "TEXT NOT NULL DEFAULT ''")
         await self._add_column("jobs", "retry_part", "TEXT NOT NULL DEFAULT ''")
+        await self._add_column("jobs", "origin_path", "TEXT NOT NULL DEFAULT ''")
 
     async def _add_column(self, table: str, name: str, declaration: str) -> None:
         cursor = await self.conn.execute(f"PRAGMA table_info({table})")
