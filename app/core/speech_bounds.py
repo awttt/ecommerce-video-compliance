@@ -142,6 +142,9 @@ def _boundary(env: Envelope | None, lo: float, hi: float, expected: float, side:
     return Boundary(valley, "valley", valley - 0.01, valley + 0.01)
 
 
+_BOUNDARY_GUARD = 0.005  # 切点至少离上/下一句词边界这么远
+
+
 def start_boundary(env: Envelope | None, start: float, prev_end: float | None) -> Boundary:
     """删除段起点。prev_end 是上一句最后一个字的终点。"""
     if prev_end is None and start <= EDGE_SNAP:
@@ -149,8 +152,18 @@ def start_boundary(env: Envelope | None, start: float, prev_end: float | None) -
     anchor = prev_end if prev_end is not None else max(0.0, start - NO_PREV_LOOKBACK)
     lo = max(0.0, min(anchor, start) - SEARCH_PAD)
     hi = start + SEARCH_PAD
+    # 切点不能吃掉上一句的末字
+    if prev_end is not None:
+        lo = max(lo, prev_end + _BOUNDARY_GUARD)
     expected = (anchor + start) / 2 if prev_end is not None else max(0.0, start - 0.05)
-    return _boundary(env, lo, hi, expected, "start")
+    expected = max(expected, lo)
+    b = _boundary(env, lo, hi, expected, "start")
+    if b.time < lo:
+        b.time = lo
+        b.method = "timestamp" if b.method == "silence" and b.time == expected else b.method
+    if b.lo < lo:
+        b.lo = lo
+    return b
 
 
 def end_boundary(env: Envelope | None, end: float, next_start: float | None, duration: float) -> Boundary:
@@ -160,8 +173,17 @@ def end_boundary(env: Envelope | None, end: float, next_start: float | None, dur
     anchor = next_start if next_start is not None else min(duration, end + NO_PREV_LOOKBACK)
     lo = max(0.0, end - SEARCH_PAD)
     hi = min(duration, max(anchor, end) + SEARCH_PAD)
+    # 切点不能切进下一句的第一个字
+    if next_start is not None:
+        hi = min(hi, next_start - _BOUNDARY_GUARD)
     expected = (end + anchor) / 2 if next_start is not None else min(duration, end + 0.05)
-    return _boundary(env, lo, hi, expected, "end")
+    expected = min(expected, hi)
+    b = _boundary(env, lo, hi, expected, "end")
+    if b.time > hi:
+        b.time = hi
+    if b.hi > hi:
+        b.hi = hi
+    return b
 
 
 def snap_to_frame(boundary: Boundary, frame_times: list[float]) -> float:

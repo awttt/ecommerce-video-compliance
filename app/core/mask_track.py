@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.core.bbox import iou
 from app.core.ffmpeg import VideoProbe, ffmpeg_slot, resolve_bin, spawn_process, thread_args, vfr_args
 from app.schemas import Finding
 
@@ -31,6 +32,7 @@ REGION_MAX_W = 640
 REGION_MAX_H = 360
 MIN_TEMPLATE_STD = 5.0
 MAX_SCAN_SEC = 120.0
+BRIDGE_GAP = 0.8
 _PTS_TIME = re.compile(r"pts_time:([0-9eE.+\-]+)")
 
 
@@ -114,6 +116,135 @@ def refine_box(gray, box: tuple[int, int, int, int]) -> tuple[tuple[int, int, in
     return refined, True
 
 
+def _bridge_gaps(pieces: list[MaskPiece], interval: float) -> list[MaskPiece]:
+    """相邻两段之间的空档不超过 max(BRIDGE_GAP, interval) 就补上。
+    两段框中心距离不超过 0.2 才补（框差太远说明是两处不同的文字）。
+    补法：把前一段的 end_sec 和后一段的 start_sec 改成空档中点。"""
+    ordered = sorted(pieces, key=lambda item: item.start_sec)
+    limit = max(BRIDGE_GAP, interval)
+    for index in range(len(ordered) - 1):
+        cur, nxt = ordered[index], ordered[index + 1]
+        gap = nxt.start_sec - cur.end_sec
+        if gap <= 0 or gap > limit:
+            continue
+        cx = abs((cur.x + cur.w / 2) - (nxt.x + nxt.w / 2))
+        cy = abs((cur.y + cur.h / 2) - (nxt.y + nxt.h / 2))
+        if math.hypot(cx, cy) > 0.2:
+            continue
+        mid = (cur.end_sec + nxt.start_sec) / 2
+        cur.end_sec = mid
+        nxt.start_sec = mid
+    return ordered
+
+
+def _widen_to_text(piece: MaskPiece, text: str) -> MaskPiece:
+    """按文字长度估最小宽度：数字/字母按 0.6 倍高、中日韩按 1.0 倍高累加，再加 1 个字高的余量。
+    估出来比现宽的 0.9 倍还大就以当前中心加宽。夹在 [0, 1] 内。"""
+    plain = "".join(ch for ch in text if ch.isalnum())
+    units = sum(0.6 if ord(ch) < 0x2E80 else 1.0 for ch in plain)
+    min_w = (units + 1.0) * piece.h
+    if piece.w >= 0.9 * min_w:
+        return piece
+    center = piece.x + piece.w / 2
+    x = min(max(0.0, center - min_w / 2), max(0.0, 1.0 - min_w))
+    return MaskPiece(piece.start_sec, piece.end_sec, round(x, 4), piece.y, round(min_w, 4), piece.h)
+
+
+def merge_mask_list(masks: list[dict]) -> list[dict]:
+    """把「同一处文字」的遮挡合并成一条。
+    两条遮挡的时间重叠超过较短那条的 50%，且任一对分段框 IoU > 0.5，就并成一条：
+    分段取两者全部分段按时间排序后合并（重叠或相接 < 0.5 秒的分段取并集框），
+    text 取更长的，method 取 tracked 优先，manual 只要有一条是 True 就是 True，
+    enabled 只要有一条是 True 就是 True，id 取第一条的，style/sticker 取第一条的。
+    反复迭代到不再有可合并的为止。输入分段保证不重叠（同一条内）。"""
+    def _time_overlap(a: dict, b: dict) -> float:
+        spans_a = sorted((piece["start_sec"], piece["end_sec"]) for piece in a.get("pieces", []))
+        spans_b = sorted((piece["start_sec"], piece["end_sec"]) for piece in b.get("pieces", []))
+        total = 0.0
+        i = j = 0
+        while i < len(spans_a) and j < len(spans_b):
+            start = max(spans_a[i][0], spans_b[j][0])
+            end = min(spans_a[i][1], spans_b[j][1])
+            if end > start:
+                total += end - start
+            if spans_a[i][1] < spans_b[j][1]:
+                i += 1
+            else:
+                j += 1
+        return total
+
+    def _duration(mask: dict) -> float:
+        return sum(piece["end_sec"] - piece["start_sec"] for piece in mask.get("pieces", []))
+
+    def _mergeable(a: dict, b: dict) -> bool:
+        if not a.get("pieces") or not b.get("pieces"):
+            return False
+        shorter = min(_duration(a), _duration(b))
+        if shorter <= 0 or _time_overlap(a, b) <= 0.5 * shorter:
+            return False
+        return any(
+            iou(item, piece) > 0.5
+            for item in a["pieces"]
+            for piece in b["pieces"]
+        )
+
+    def _absorb(a: dict, b: dict) -> dict:
+        merged = _merge_pieces(
+            [(piece["start_sec"], piece["end_sec"], dict(piece)) for piece in a.get("pieces", [])],
+            [(piece["start_sec"], piece["end_sec"], dict(piece)) for piece in b.get("pieces", [])],
+        )
+        out = dict(a)
+        out["pieces"] = [dict(piece, start_sec=start, end_sec=end) for start, end, piece in merged]
+        text_a, text_b = a.get("text", ""), b.get("text", "")
+        out["text"] = text_a if len(text_a) >= len(text_b) else text_b
+        if a.get("method") == "tracked" or b.get("method") == "tracked":
+            out["method"] = "tracked"
+        else:
+            out["method"] = a.get("method", b.get("method"))
+        out["manual"] = bool(a.get("manual")) or bool(b.get("manual"))
+        out["enabled"] = bool(a.get("enabled")) or bool(b.get("enabled"))
+        return out
+
+    items = [dict(mask) for mask in masks]
+    index = 0
+    while index < len(items):
+        other = index + 1
+        while other < len(items):
+            if _mergeable(items[index], items[other]):
+                items[index] = _absorb(items[index], items[other])
+                del items[other]
+            else:
+                other += 1
+        index += 1
+    return items
+
+
+def _merge_pieces(a_pieces: list, b_pieces: list) -> list:
+    flat = sorted(
+        [(start, end, piece) for start, end, piece in a_pieces]
+        + [(start, end, piece) for start, end, piece in b_pieces],
+        key=lambda item: item[0],
+    )
+    result: list[tuple[float, float, dict]] = []
+    for start, end, piece in flat:
+        if result:
+            prev = result[-1][2]
+            if start <= result[-1][1] + 0.5 and iou(piece, prev) > 0.4:
+                merged = dict(prev)
+                union_x = min(prev["x"], piece["x"])
+                union_y = min(prev["y"], piece["y"])
+                union_w = max(prev["x"] + prev["w"], piece["x"] + piece["w"]) - union_x
+                union_h = max(prev["y"] + prev["h"], piece["y"] + piece["h"]) - union_y
+                merged["x"] = union_x
+                merged["y"] = union_y
+                merged["w"] = union_w
+                merged["h"] = union_h
+                result[-1] = (result[-1][0], max(result[-1][1], end), merged)
+                continue
+        result.append((start, end, dict(piece)))
+    return result
+
+
 def compress(
     frames: list[tuple[int, tuple[int, int, int, int]]],
     tolerance: int,
@@ -191,6 +322,7 @@ def model_only_track(
     duration: float,
     display_size: tuple[int, int],
     margin_sec: float,
+    text: str = "",
 ) -> MaskTrack:
     ordered = sorted(boxes, key=lambda item: float(item.get("t") or 0))
     width, height = display_size
@@ -230,7 +362,7 @@ def model_only_track(
             )
         if piece.end_sec > piece.start_sec:
             pieces.append(piece)
-    return MaskTrack(pieces=_separate(pieces), method="model_only")
+    return MaskTrack(pieces=_finish(pieces, interval, text), method="model_only")
 
 
 async def build_track(
@@ -258,6 +390,7 @@ async def build_track(
             duration=duration,
             display_size=(width, height),
             margin_sec=margin_sec,
+            text=finding.text or "",
         )
 
     span = float(boxes[-1]["t"]) - float(boxes[0]["t"])
@@ -289,6 +422,7 @@ async def build_track(
             frame_times,
             interval,
             margin_sec,
+            finding.text or "",
         )
     except Exception as exc:
         log.warning("遮挡跟踪失败：%s", exc)
@@ -366,6 +500,7 @@ def _track_sync(
     frame_times: list[float],
     interval: float,
     margin_sec: float,
+    text: str = "",
 ) -> MaskTrack:
     import numpy as np
 
@@ -380,6 +515,7 @@ def _track_sync(
             duration=probe.duration,
             display_size=(width, height),
             margin_sec=margin_sec,
+            text=text,
         )
 
     def to_region(box: dict) -> tuple[int, int, int, int]:
@@ -417,6 +553,7 @@ def _track_sync(
             duration=probe.duration,
             display_size=(width, height),
             margin_sec=margin_sec,
+            text=text,
         )
 
     positions: list[tuple[int, int]] = [(0, 0)] * count
@@ -525,8 +662,9 @@ def _track_sync(
             duration=probe.duration,
             display_size=(width, height),
             margin_sec=margin_sec,
+            text=text,
         )
-    return MaskTrack(pieces=_separate(pieces), method="tracked")
+    return MaskTrack(pieces=_finish(pieces, interval, text), method="tracked")
 
 
 def _cut_template(gray, box: tuple[int, int, int, int]):
@@ -702,6 +840,11 @@ def _separate(pieces: list[MaskPiece]) -> list[MaskPiece]:
         if current.end_sec > nxt.start_sec:
             current.end_sec = nxt.start_sec
     return [item for item in ordered if item.end_sec > item.start_sec]
+
+
+def _finish(pieces: list[MaskPiece], interval: float, text: str) -> list[MaskPiece]:
+    bridged = _bridge_gaps(_separate(pieces), interval)
+    return [_widen_to_text(piece, text) for piece in bridged]
 
 
 def _snap_down(sec: float, frame_times: list[float]) -> float:

@@ -730,6 +730,9 @@ export function Shell() {
           : `/api/jobs/${job.id}/media`;
   const mediaMime =
     source === "output" || job?.preview_status === "ready" ? "video/mp4" : previewMime(job?.filename || "");
+  useEffect(() => {
+    setPlaying(false);
+  }, [mediaUrl]);
   const uploadReady = Boolean(settings?.account_logged_in);
   const planDirty = !job?.edit_rendered || !samePlan(cuts, masks, job?.cuts ?? [], savedMasks);
   const stageRef = useRef<HTMLDivElement>(null);

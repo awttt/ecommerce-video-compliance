@@ -301,6 +301,9 @@ def _filter_graph(
         video_end = end
         start = snap_seconds(start, frame_times, duration)
         end = snap_seconds(end, frame_times, duration)
+        # 音画用同一组秒数：音频也按视频 trim 的半帧补偿取，避免每段差半帧并累积
+        a_start = _video_start(video_start, frame_times, half) if video_start > 0 else 0.0
+        a_end = _video_end(video_end, frame_times, half) if video_end < duration else duration
         if label == "0:v":
             source_label = "0:v"
         elif len(keeps) == 1:
@@ -310,9 +313,9 @@ def _filter_graph(
         video = f"[{source_label}]trim"
         video_bits: list[str] = []
         if video_start > 0:
-            video_bits.append(f"start={_video_start(video_start, frame_times, half) + start_time:.6f}")
+            video_bits.append(f"start={a_start + start_time:.6f}")
         if video_end < duration:
-            video_bits.append(f"end={_video_end(video_end, frame_times, half) + start_time:.6f}")
+            video_bits.append(f"end={a_end + start_time:.6f}")
         if video_bits:
             video += "=" + ":".join(video_bits)
         video += f",setpts=PTS-STARTPTS[v{index}]"
@@ -320,13 +323,13 @@ def _filter_graph(
         video_labels.append(f"[v{index}]")
         if has_audio:
             audio = (
-                f"[0:a]atrim=start={start + start_time:.6f}:end={end + start_time:.6f},"
+                f"[0:a]atrim=start={a_start + start_time:.6f}:end={a_end + start_time:.6f},"
                 "asetpts=PTS-STARTPTS"
             )
-            if start > 0:
+            if a_start > 0:
                 audio += ",afade=t=in:st=0:d=0.008"
-            if end < duration:
-                audio += f",afade=t=out:st={end - start - 0.008:.6f}:d=0.008"
+            if a_end < duration:
+                audio += f",afade=t=out:st={a_end - a_start - 0.008:.6f}:d=0.008"
             audio += f"[a{index}]"
             parts.append(audio)
             audio_labels.append(f"[a{index}]")

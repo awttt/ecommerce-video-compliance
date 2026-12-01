@@ -414,6 +414,22 @@ body {
   background: #101815;
 }
 
+/* 换源之后 WKWebView 会把 video 叠在控件上，播放和暂停点不到。画面不接点击，控件留在上面。 */
+.video-shell .video-js .vjs-tech {
+  pointer-events: none;
+}
+
+.video-shell .video-js .vjs-control-bar,
+.video-shell .video-js .vjs-big-play-button,
+.video-shell .video-js .vjs-modal-dialog,
+.video-shell .video-js .vjs-loading-spinner {
+  z-index: 3;
+}
+
+.video-shell .video-js:not(.vjs-error) .vjs-control-bar {
+  display: flex;
+}
+
 .workspace-results .findings-empty {
   padding: 16px 8px;
 }
@@ -1462,6 +1478,7 @@ body {
   position: absolute;
   inset: 0;
   bottom: 40px;
+  overflow: hidden;
   pointer-events: none;
 }
 

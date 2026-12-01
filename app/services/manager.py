@@ -36,7 +36,7 @@ from app.core.relay import (
 )
 from app.logging_setup import redact
 from app.core.editor import cuttable_findings, keeps_for, normalize_cuts, plan_speech_cuts, render_clean_video
-from app.core.mask_track import build_track
+from app.core.mask_track import build_track, merge_mask_list
 from app.core.ffmpeg import (
     FFmpegError,
     extract_strip,
@@ -2093,7 +2093,7 @@ class JobManager:
         masks: list[dict] = []
         unlocated: list[dict] = []
         pictures = [item for item in usable if item.source == "画面"]
-        for number, finding in enumerate(pictures, start=1):
+        for finding in pictures:
             track = await build_track(
                 source,
                 finding,
@@ -2114,7 +2114,6 @@ class JobManager:
                 continue
             masks.append(
                 {
-                    "id": f"m{number}",
                     "enabled": True,
                     "manual": False,
                     "style": "mosaic",
@@ -2125,6 +2124,9 @@ class JobManager:
                     "pieces": [asdict(piece) for piece in track.pieces],
                 }
             )
+        masks = merge_mask_list(masks)
+        for number, mask in enumerate(masks, start=1):
+            mask["id"] = f"m{number}"
         state.edit_plan = _plan_payload(
             padding_sec,
             cuts,
