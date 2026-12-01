@@ -106,6 +106,7 @@ const SHOW_JSON_EXPORT = false;
 const SHOW_CUT_BUTTON = false;
 
 const ASR_ENGINE_OPTIONS = [
+  { value: "16k_zh", label: "通用引擎 16k_zh（免费资源包）" },
   { value: "16k_zh_en_2.0", label: "大模型 2.0（16k_zh_en_2.0）" },
 ];
 
@@ -408,7 +409,9 @@ export function Shell() {
       timeout_sec: settings.timeout_sec,
       asr_enabled: settings.asr_enabled,
       model: settings.model,
-      asr_engine: settings.asr_engine === "16k_zh_en_2.0" ? settings.asr_engine : "16k_zh_en_2.0",
+      asr_engine: ASR_ENGINE_OPTIONS.some((item) => item.value === settings.asr_engine)
+        ? settings.asr_engine
+        : "16k_zh_en_2.0",
     });
   }, [form, settings]);
 
@@ -1638,7 +1641,7 @@ export function Shell() {
           <Form.Item label="口播检测" name="asr_enabled" valuePropName="checked" extra="关闭后只检测画面，不再提取音频。口播凭证在登录后自动获取，不保存在本机。">
             <Switch checkedChildren="开" unCheckedChildren="关" />
           </Form.Item>
-          <Form.Item label="录音识别引擎" name="asr_engine" rules={[{ required: true }]} extra="口播使用腾讯云录音文件识别大模型 2.0。">
+          <Form.Item label="录音识别引擎" name="asr_engine" rules={[{ required: true }]} extra="免费的 10 小时包只抵扣通用引擎。大模型 2.0 需要对应的资源包。">
             <Select options={ASR_ENGINE_OPTIONS} />
           </Form.Item>
         </Form>
