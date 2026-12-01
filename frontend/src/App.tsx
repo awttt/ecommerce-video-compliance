@@ -87,6 +87,7 @@ import {
 import { batchElapsed, jobElapsed } from "./elapsed";
 import { FindingsTable, type FindingsTableHandle } from "./FindingsTable";
 import { findingKey } from "./findingsView";
+import { PREVIEW_DOCK_THRESHOLDS, shouldDockPreview } from "./previewDock";
 import { draftsFromPhrases, groupKey, phrasesFromDrafts, RULE_GROUPS } from "./ruleForm";
 import { diffCompanyRules } from "./ruleDiff";
 import { samePlan } from "./planDirty";
@@ -115,6 +116,7 @@ const SHOW_JSON_EXPORT = false;
 const SHOW_CUT_BUTTON = true;
 
 const ASR_ENGINE_OPTIONS = [
+  { value: "16k_zh", label: "通用引擎 16k_zh（免费资源包）" },
   { value: "16k_zh_en_2.0", label: "大模型 2.0（16k_zh_en_2.0）" },
 ];
 
@@ -427,7 +429,9 @@ export function Shell() {
       timeout_sec: settings.timeout_sec,
       asr_enabled: settings.asr_enabled,
       model: settings.model,
-      asr_engine: settings.asr_engine === "16k_zh_en_2.0" ? settings.asr_engine : "16k_zh_en_2.0",
+      asr_engine: ASR_ENGINE_OPTIONS.some((item) => item.value === settings.asr_engine)
+        ? settings.asr_engine
+        : "16k_zh_en_2.0",
     });
   }, [form, settings]);
 
@@ -728,6 +732,38 @@ export function Shell() {
     source === "output" || job?.preview_status === "ready" ? "video/mp4" : previewMime(job?.filename || "");
   const uploadReady = Boolean(settings?.account_logged_in);
   const planDirty = !job?.edit_rendered || !samePlan(cuts, masks, job?.cuts ?? [], savedMasks);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [dockWanted, setDockWanted] = useState(false);
+  const [pipDismissed, setPipDismissed] = useState(false);
+  const [dockHeight, setDockHeight] = useState<number | null>(null);
+  const pip = Boolean(mediaUrl) && dockWanted && !pipDismissed;
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || !mediaUrl) {
+      setDockWanted(false);
+      setDockHeight(null);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        const wanted = shouldDockPreview({
+          top: entry.boundingClientRect.top,
+          height: entry.boundingClientRect.height,
+          intersectionRatio: entry.intersectionRatio,
+        });
+        setDockWanted(wanted);
+        if (wanted) {
+          setDockHeight((current) => current ?? Math.round(entry.boundingClientRect.height));
+        } else {
+          setDockHeight(null);
+          setPipDismissed(false);
+        }
+      },
+      { rootMargin: "-72px 0px 0px 0px", threshold: PREVIEW_DOCK_THRESHOLDS },
+    );
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, [mediaUrl, job?.id]);
 
   function commitPicked(next: PickedVideo[]) {
     pickedRef.current = next;
@@ -1036,7 +1072,8 @@ export function Shell() {
 
   function seekTo(finding: Finding) {
     setActiveKey(findingKey(finding));
-    seekOriginal(finding.start_sec, true);
+    setPipDismissed(false);
+    seekOriginal(finding.start_sec, false);
   }
 
   function revealFinding(finding: Finding) {
@@ -1116,7 +1153,7 @@ export function Shell() {
           ) : null}
         </nav>
       </header>
-      <div className="page">
+      <div className={pip ? "page has-video-pip" : "page"}>
         <Card className="workspace">
           <div className="workspace-top">
             <section className="workspace-upload">
@@ -1372,49 +1409,65 @@ export function Shell() {
                         ]}
                       />
                     ) : null}
-                    <div className="preview-stage">
-                    <VideoPane
-                      mediaUrl={mediaUrl}
-                      mimeType={mediaMime}
-                      loading={job.preview_status === "pending"}
-                      emptyText={job.preview_status === "failed" && job.preview_hint ? job.preview_hint : "还没有可预览的视频"}
-                      onTime={handleTime}
-                      overlay={
-                        editorOn && source === "media" ? (
-                          <MaskOverlay
-                            element={playerElement}
-                            masks={masks}
-                            currentTime={currentTime}
-                            selectedId={selectedMask}
-                            editable={!playing}
-                            applyWhole={applyWhole}
-                            onSelect={setSelectedMask}
-                            onChange={(next) => {
-                              rememberMasks(masksRef.current.map((item) => (item.id === next.id ? next : item)));
-                            }}
-                            onCreate={(rect) => {
-                              const base = newManualMask(
-                                currentTimeRef.current,
-                                job.duration_sec || 0,
-                                maskStyle,
-                                maskStyle === "sticker" ? maskSticker : null,
-                              );
-                              base.pieces = [{ ...base.pieces[0], ...rect }];
-                              rememberMasks([...masksRef.current, base]);
-                              setSelectedMask(base.id);
-                            }}
-                          />
-                        ) : null
-                      }
-                      onReady={(player) => {
-                        seekRef.current = player.seek;
-                        setPlayerElement(player.element);
-                        if (pendingSeek.current == null) return;
-                        const sec = pendingSeek.current;
-                        pendingSeek.current = null;
-                        player.seek(sec, { play: false });
-                      }}
-                    />
+                    <div
+                      className="preview-stage"
+                      ref={stageRef}
+                      style={pip && dockHeight ? { minHeight: dockHeight } : undefined}
+                    >
+                      {pip ? <div className="video-pip-placeholder">画面已收到右侧</div> : null}
+                      <div className={pip ? "video-pip" : "video-pip-anchor"}>
+                        {pip ? (
+                          <button type="button" className="video-pip-close" onClick={() => setPipDismissed(true)}>
+                            收起
+                          </button>
+                        ) : null}
+                        <VideoPane
+                          mediaUrl={mediaUrl}
+                          mimeType={mediaMime}
+                          loading={job.preview_status === "pending"}
+                          emptyText={
+                            job.preview_status === "failed" && job.preview_hint
+                              ? job.preview_hint
+                              : "还没有可预览的视频"
+                          }
+                          onTime={handleTime}
+                          overlay={
+                            editorOn && source === "media" ? (
+                              <MaskOverlay
+                                element={playerElement}
+                                masks={masks}
+                                currentTime={currentTime}
+                                selectedId={selectedMask}
+                                editable={!playing}
+                                applyWhole={applyWhole}
+                                onSelect={setSelectedMask}
+                                onChange={(next) => {
+                                  rememberMasks(masksRef.current.map((item) => (item.id === next.id ? next : item)));
+                                }}
+                                onCreate={(rect) => {
+                                  const base = newManualMask(
+                                    currentTimeRef.current,
+                                    job.duration_sec || 0,
+                                    maskStyle,
+                                    maskStyle === "sticker" ? maskSticker : null,
+                                  );
+                                  base.pieces = [{ ...base.pieces[0], ...rect }];
+                                  rememberMasks([...masksRef.current, base]);
+                                  setSelectedMask(base.id);
+                                }}
+                              />
+                            ) : null
+                          }
+                          onReady={(player) => {
+                            seekRef.current = player.seek;
+                            setPlayerElement(player.element);
+                            if (pendingSeek.current == null) return;
+                            const sec = pendingSeek.current;
+                            pendingSeek.current = null;
+                            player.seek(sec, { play: false });
+                          }}
+                        />
+                      </div>
                     </div>
                     {job.preview_hint && !previewBlocked ? <div className="hint">{job.preview_hint}</div> : null}
                     {editorOn && coversDuration(cuts, job.duration_sec) ? (
@@ -1822,7 +1875,7 @@ export function Shell() {
           <Form.Item label="口播检测" name="asr_enabled" valuePropName="checked" extra="关闭后只检测画面，不再提取音频。口播凭证在登录后自动获取，不保存在本机。">
             <Switch checkedChildren="开" unCheckedChildren="关" />
           </Form.Item>
-          <Form.Item label="录音识别引擎" name="asr_engine" rules={[{ required: true }]} extra="口播使用腾讯云录音文件识别大模型 2.0。">
+          <Form.Item label="录音识别引擎" name="asr_engine" rules={[{ required: true }]} extra="免费的 10 小时包只抵扣通用引擎。大模型 2.0 需要对应的资源包。">
             <Select options={ASR_ENGINE_OPTIONS} />
           </Form.Item>
         </Form>
