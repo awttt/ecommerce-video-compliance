@@ -1329,7 +1329,10 @@ export function Shell() {
                       {pip ? <div className="video-pip-placeholder">画面已收到右侧</div> : null}
                       <div className={pip ? "video-pip" : "video-pip-anchor"}>
                         {pip ? (
-                          <button type="button" className="video-pip-close" onClick={() => setPipDismissed(true)}>
+                          <button type="button" className="video-pip-close" aria-label="收起预览" onClick={() => setPipDismissed(true)}>
+                            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+                              <path d="M3 5.2L7 9l4-3.8" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                            </svg>
                             收起
                           </button>
                         ) : null}
