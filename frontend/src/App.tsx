@@ -79,6 +79,7 @@ import {
 import { batchElapsed, jobElapsed } from "./elapsed";
 import { FindingsTable, type FindingsTableHandle } from "./FindingsTable";
 import { findingKey } from "./findingsView";
+import { PREVIEW_DOCK_THRESHOLDS, shouldDockPreview } from "./previewDock";
 import { draftsFromPhrases, groupKey, phrasesFromDrafts, RULE_GROUPS } from "./ruleForm";
 import { diffCompanyRules } from "./ruleDiff";
 import { CATEGORY_COLOR, TERMINAL, type CutSpan, type Finding, type Job, type Settings } from "./types";
@@ -688,6 +689,38 @@ export function Shell() {
   const mediaMime =
     source === "output" || job?.preview_status === "ready" ? "video/mp4" : previewMime(job?.filename || "");
   const uploadReady = Boolean(settings?.account_logged_in);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [dockWanted, setDockWanted] = useState(false);
+  const [pipDismissed, setPipDismissed] = useState(false);
+  const [dockHeight, setDockHeight] = useState<number | null>(null);
+  const pip = Boolean(mediaUrl) && dockWanted && !pipDismissed;
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || !mediaUrl) {
+      setDockWanted(false);
+      setDockHeight(null);
+      return undefined;
+    }
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        const wanted = shouldDockPreview({
+          top: entry.boundingClientRect.top,
+          height: entry.boundingClientRect.height,
+          intersectionRatio: entry.intersectionRatio,
+        });
+        setDockWanted(wanted);
+        if (wanted) {
+          setDockHeight((current) => current ?? Math.round(entry.boundingClientRect.height));
+        } else {
+          setDockHeight(null);
+          setPipDismissed(false);
+        }
+      },
+      { rootMargin: "-72px 0px 0px 0px", threshold: PREVIEW_DOCK_THRESHOLDS },
+    );
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, [mediaUrl, job?.id]);
 
   function commitPicked(next: PickedVideo[]) {
     pickedRef.current = next;
@@ -951,7 +984,8 @@ export function Shell() {
 
   function seekTo(finding: Finding) {
     setActiveKey(findingKey(finding));
-    seekOriginal(finding.start_sec, true);
+    setPipDismissed(false);
+    seekOriginal(finding.start_sec, false);
   }
 
   function revealFinding(finding: Finding) {
@@ -1031,7 +1065,7 @@ export function Shell() {
           ) : null}
         </nav>
       </header>
-      <div className="page">
+      <div className={pip ? "page has-video-pip" : "page"}>
         <Card className="workspace">
           <div className="workspace-top">
             <section className="workspace-upload">
@@ -1287,21 +1321,37 @@ export function Shell() {
                         ]}
                       />
                     ) : null}
-                    <div className="preview-stage">
-                    <VideoPane
-                      mediaUrl={mediaUrl}
-                      mimeType={mediaMime}
-                      loading={job.preview_status === "pending"}
-                      emptyText={job.preview_status === "failed" && job.preview_hint ? job.preview_hint : "还没有可预览的视频"}
-                      onTime={handleTime}
-                      onReady={(player) => {
-                        seekRef.current = player.seek;
-                        if (pendingSeek.current == null) return;
-                        const sec = pendingSeek.current;
-                        pendingSeek.current = null;
-                        player.seek(sec, { play: false });
-                      }}
-                    />
+                    <div
+                      className="preview-stage"
+                      ref={stageRef}
+                      style={pip && dockHeight ? { minHeight: dockHeight } : undefined}
+                    >
+                      {pip ? <div className="video-pip-placeholder">画面已收到右侧</div> : null}
+                      <div className={pip ? "video-pip" : "video-pip-anchor"}>
+                        {pip ? (
+                          <button type="button" className="video-pip-close" onClick={() => setPipDismissed(true)}>
+                            收起
+                          </button>
+                        ) : null}
+                        <VideoPane
+                          mediaUrl={mediaUrl}
+                          mimeType={mediaMime}
+                          loading={job.preview_status === "pending"}
+                          emptyText={
+                            job.preview_status === "failed" && job.preview_hint
+                              ? job.preview_hint
+                              : "还没有可预览的视频"
+                          }
+                          onTime={handleTime}
+                          onReady={(player) => {
+                            seekRef.current = player.seek;
+                            if (pendingSeek.current == null) return;
+                            const sec = pendingSeek.current;
+                            pendingSeek.current = null;
+                            player.seek(sec, { play: false });
+                          }}
+                        />
+                      </div>
                     </div>
                     {job.preview_hint && !previewBlocked ? <div className="hint">{job.preview_hint}</div> : null}
                     {editorOn && coversDuration(cuts, job.duration_sec) ? (

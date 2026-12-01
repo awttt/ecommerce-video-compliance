@@ -25,6 +25,12 @@
   --cat-brand: #4b7fa6;
   --danger: #ff4d4f;
 
+  --page-max: 1480px;
+  --page-pad-x: 32px;
+  /* 侧贴播放器的宽度和与卡片之间的空隙，卡片让位按这两项算。 */
+  --pip-w: 264px;
+  --pip-gap: 16px;
+
   --radius-card: 14px;
   --radius-ctl: 8px;
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03), 0 6px 16px rgba(0, 0, 0, 0.08);
@@ -155,9 +161,9 @@ body {
 /* ---------- 页面容器与卡片 ---------- */
 
 .page {
-  max-width: 1480px;
+  max-width: var(--page-max);
   margin: 0 auto;
-  padding: 28px 32px 72px;
+  padding: 28px var(--page-pad-x) 72px;
 }
 
 .app-shell .ant-card {
@@ -283,29 +289,125 @@ body {
 
 .preview-main {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 0 auto;
   flex-direction: column;
-  min-height: 0;
   margin-top: 8px;
+}
+
+/* 时间轴里的色块是绝对定位，内容高度算成 0，纵向弹性布局会把它压成一条线，图例就叠上去。 */
+.preview-main > .hint,
+.preview-main > .timeline,
+.preview-main > .legend,
+.preview-main > .toolbar,
+.preview-main > .ant-alert,
+.preview-main > .ant-segmented,
+.preview-main > .cut-editor {
+  flex-shrink: 0;
 }
 
 .preview-stage {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  min-height: 112px;
+  min-height: 380px;
+}
+
+.video-pip-anchor {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 380px;
+}
+
+/* 向下滚过预览后，同一播放器贴在页面右侧。右侧留白让识别结果整表仍可读。 */
+.video-pip {
+  position: fixed;
+  z-index: 18;
+  top: 84px;
+  right: calc(max(0px, (100vw - var(--page-max)) / 2) + var(--page-pad-x));
+  display: flex;
+  flex-direction: column;
+  width: var(--pip-w);
+  height: min(520px, calc(100vh - 108px));
+  overflow: hidden;
+  border-radius: 12px;
+  background: #101815;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+.page.has-video-pip .workspace {
+  margin-right: calc(var(--pip-w) + var(--pip-gap));
+}
+
+.page.has-video-pip .findings-table {
+  overflow-x: auto;
+}
+
+.video-pip .video-shell {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+}
+
+.workspace-preview .video-pip .video-shell .video-js,
+.video-pip .video-shell .video-js {
+  width: 100% !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  padding-top: 0 !important;
+}
+
+.video-pip .vjs-tech {
+  object-fit: contain;
+}
+
+.video-pip-placeholder {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  background: var(--wash);
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.video-pip-close {
+  position: absolute;
+  z-index: 3;
+  top: 8px;
+  right: 8px;
+  padding: 2px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-size: 12px;
+  line-height: 22px;
+  cursor: pointer;
+}
+
+.video-pip-close:hover {
+  background: rgba(0, 0, 0, 0.82);
 }
 
 .preview-stage .video-shell,
 .preview-stage .video-empty,
 .workspace-preview-inner > .video-empty {
   flex: 1 1 auto;
-  min-height: 112px;
+  min-height: 380px;
 }
 
 .workspace-preview .video-shell .video-js {
   height: 100%;
-  min-height: 112px;
+  min-height: 380px;
+}
+
+.workspace-preview .vjs-tech {
+  object-fit: contain;
+  background: #101815;
 }
 
 .workspace-results .findings-empty {
@@ -629,7 +731,9 @@ body {
 
 .timeline {
   position: relative;
+  flex-shrink: 0;
   height: 42px;
+  min-height: 42px;
   margin-top: 14px;
   border: 1px solid var(--line-soft);
   border-radius: 10px;
@@ -826,6 +930,7 @@ body {
 /* ---------- 剪辑台 ---------- */
 
 .cut-editor {
+  flex-shrink: 0;
   margin-top: 14px;
   outline: none;
   user-select: none;
@@ -1219,7 +1324,9 @@ body {
   }
 
   .page {
-    padding: 20px 16px 48px;
+    --page-pad-x: 16px;
+    --pip-w: 200px;
+    padding: 20px var(--page-pad-x) 48px;
   }
 
   .app-shell .ant-card-body {
@@ -1228,6 +1335,15 @@ body {
 
   .auth-card .ant-card-body {
     padding: 28px 24px;
+  }
+
+  .preview-stage,
+  .video-pip-anchor,
+  .preview-stage .video-shell,
+  .preview-stage .video-empty,
+  .workspace-preview-inner > .video-empty,
+  .workspace-preview .video-shell .video-js {
+    min-height: 220px;
   }
 
   .video-shell .video-js {
@@ -1252,6 +1368,17 @@ body {
 
   .workspace-preview {
     min-height: 240px;
+  }
+
+  .video-pip {
+    top: 76px;
+    right: var(--page-pad-x);
+    width: var(--pip-w);
+    height: min(360px, calc(100vh - 96px));
+  }
+
+  .page.has-video-pip .workspace {
+    margin-right: calc(var(--pip-w) + var(--pip-gap));
   }
 }
 
