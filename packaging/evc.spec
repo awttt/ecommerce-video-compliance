@@ -11,12 +11,21 @@ from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
-_BUNDLE = Path(SPECPATH).resolve() / "evc_numpy_bundle.py"
-_bundle_spec = importlib.util.spec_from_file_location("evc_numpy_bundle", _BUNDLE)
-_bundle = importlib.util.module_from_spec(_bundle_spec)
-_bundle_spec.loader.exec_module(_bundle)
+_SPECPATH = Path(SPECPATH).resolve()
+
+
+def _load_packaging(name: str):
+    path = _SPECPATH / f"{name}.py"
+    module_spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    return module
+
+
+_bundle = _load_packaging("evc_numpy_bundle")
 drop_numpy_tests = _bundle.drop_numpy_tests
 is_numpy_tests_path = _bundle.is_numpy_tests_path
+drop_windows_os_dlls = _load_packaging("evc_windows_bundle").drop_windows_os_dlls
 
 ROOT = Path(SPECPATH).resolve().parent
 
@@ -132,6 +141,12 @@ a = Analysis(
 for _toc_name in ("pure", "datas", "binaries"):
     _toc = getattr(a, _toc_name)
     _toc[:] = drop_numpy_tests(_toc)
+
+# api-ms-win-*、ext-ms-win-* 和 ucrtbase.dll 是系统 DLL。跟 python312.dll 放在
+# _internal 里时，别的 Windows 上 LoadLibrary 会报找不到模块，程序还没进 Python。
+for _toc_name in ("datas", "binaries"):
+    _toc = getattr(a, _toc_name)
+    _toc[:] = drop_windows_os_dlls(_toc)
 
 # 动态库由 packaging/hooks 收集。collect_dynamic_libs 返回 (源文件, 目标目录) 二元组，
 # 只能交给 hook 的 binaries。直接拼进 a.binaries 会在 COLLECT 时按三元组拆开而失败。

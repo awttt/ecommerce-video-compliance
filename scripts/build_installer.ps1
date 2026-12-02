@@ -69,6 +69,9 @@ if (-not (Test-Path (Join-Path $dist "ffmpeg.exe")) -or -not (Test-Path (Join-Pa
     Copy-Item $ffmpeg.FullName, $ffprobe -Destination $dist
 }
 
+# 系统 API 集和 ucrtbase 不能进安装包，否则别的 Windows 上加载不到 python312.dll。
+& (Join-Path $PSScriptRoot "check_windows_runtime.ps1") -AppDir $dist
+
 $iscc = Find-Iscc
 if (-not $iscc) {
     throw @"

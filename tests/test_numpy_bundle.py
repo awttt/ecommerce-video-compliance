@@ -52,7 +52,7 @@ def test_packaging_filters_numpy_tests_before_collect():
     hook = (ROOT / "packaging" / "hooks" / "hook-numpy.py").read_text(encoding="utf-8")
     assert "drop_numpy_tests" in spec
     assert "is_numpy_tests_path" in hook
-    assert "evc_numpy_bundle.py" in spec
+    assert '_load_packaging("evc_numpy_bundle")' in spec
     assert "evc_numpy_bundle.py" in hook
     assert "numpy.testing" in spec
     assert "numpy.testing.tests" in spec

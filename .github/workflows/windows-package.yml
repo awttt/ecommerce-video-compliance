@@ -123,6 +123,10 @@ jobs:
           if (-not (Test-Path $ffprobe)) { throw "ffprobe.exe was not next to ffmpeg.exe" }
           Copy-Item $ffmpeg.FullName, $ffprobe -Destination "dist\VideoCompliance\"
 
+      - name: Check the bundled Windows runtime
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\check_windows_runtime.ps1 -AppDir dist\VideoCompliance
+
       - name: Install Inno Setup
         shell: pwsh
         run: |
@@ -146,6 +150,7 @@ jobs:
           foreach ($name in @("VideoCompliance.exe", "ffmpeg.exe", "ffprobe.exe")) {
             if (-not (Test-Path (Join-Path $target $name))) { throw "$name missing after install" }
           }
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\check_windows_runtime.ps1 -AppDir $target
           Write-Host "installer deployed to $target"
 
       - name: Start the package and check health
@@ -153,7 +158,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $env:EVC_DATA_DIR = Join-Path $env:RUNNER_TEMP "evc-data"
-          $exe = Join-Path (Get-Location) "dist\VideoCompliance\VideoCompliance.exe"
+          # 用户启动的是装好的程序。解压目录在构建机上能起来，不能代替这一步。
+          $exe = Join-Path $env:LOCALAPPDATA "Programs\VideoCompliance\VideoCompliance.exe"
           $proc = Start-Process -FilePath $exe -ArgumentList @("--no-window", "--port", "8765") -PassThru -WorkingDirectory (Split-Path $exe)
           try {
             $ok = $false
