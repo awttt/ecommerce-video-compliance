@@ -9,3 +9,5 @@ python-multipart>=0.0.12
 mcp>=2.3,<3
 numpy>=1.26
 opencv-python-headless>=4.9
+onnxruntime>=1.18
+rapidocr>=3,<4

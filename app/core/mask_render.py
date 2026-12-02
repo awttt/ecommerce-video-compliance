@@ -25,9 +25,48 @@ class MaskLayout:
     gates: list[tuple[float, float]]
 
 
+def _cover_origin(near: int, far: int, size: int, limit: int) -> int:
+    """偶数起点，让 [origin, origin+size) 盖住 [near, far)。居中后再取偶会露出一边，这里补回。"""
+    if size <= 0 or limit <= 0:
+        return 0
+    max_origin = _floor_even(max(0, limit - size))
+    center = _floor_even((near + far) / 2 - size / 2)
+    low = max(0, far - size)
+    high = min(near, max_origin)
+    candidates = [center, _floor_even(max(0, near)), _ceil_even(low), _floor_even(max(0, high)), 0, max_origin]
+    best = max(0, min(center, max_origin))
+    best_miss = _edge_miss(best, near, far, size)
+    best_dist = abs(best - center)
+    for origin in candidates:
+        if origin % 2:
+            origin -= 1
+        origin = max(0, min(origin, max_origin))
+        miss = _edge_miss(origin, near, far, size)
+        dist = abs(origin - center)
+        if miss < best_miss or (miss == best_miss and dist < best_dist):
+            best, best_miss, best_dist = origin, miss, dist
+    return best
+
+
+def _edge_miss(origin: int, near: int, far: int, size: int) -> int:
+    return max(0, origin - near) + max(0, far - (origin + size))
+
+
+def _clamp_pieces(pieces: list[dict]) -> list[dict]:
+    """同一条遮挡里的分段不能时间重叠：把后一段推到前一段结束处。
+    保存过的旧方案和合并结果都可能带重叠；两个 gate 同时为真时坐标是相加的，框会跳出去。"""
+    ordered: list[dict] = []
+    for piece in pieces:
+        if ordered and piece["start_sec"] < ordered[-1]["end_sec"]:
+            piece = dict(piece, start_sec=ordered[-1]["end_sec"])
+        if piece["end_sec"] > piece["start_sec"]:
+            ordered.append(piece)
+    return ordered
+
+
 def layout_mask(mask: dict, display_w: int, display_h: int, start_time: float, half: float) -> MaskLayout | None:
-    """一条遮挡用一个固定大小的块，按分段移动位置。块取所有分段里最大的宽高再加 4 像素，居中盖住每段的框。"""
-    pieces = sorted(mask.get("pieces") or [], key=lambda p: p["start_sec"])
+    """一条遮挡用一个固定大小的块，按分段移动位置。块取所有分段里最大的宽高再加 6 像素，居中盖住每段的框。"""
+    pieces = _clamp_pieces(sorted(mask.get("pieces") or [], key=lambda p: p["start_sec"]))
     if not pieces or display_w < 4 or display_h < 4:
         return None
     boxes = []
@@ -38,14 +77,12 @@ def layout_mask(mask: dict, display_w: int, display_h: int, start_time: float, h
         y1 = min(display_h, math.ceil((p["y"] + p["h"]) * display_h))
         boxes.append((x0, y0, x1, y1))
     max_w, max_h = _floor_even(display_w), _floor_even(display_h)
-    width = min(_ceil_even(max(b[2] - b[0] for b in boxes) + 4), max_w)
-    height = min(_ceil_even(max(b[3] - b[1] for b in boxes) + 4), max_h)
+    width = min(_ceil_even(max(b[2] - b[0] for b in boxes) + 6), max_w)
+    height = min(_ceil_even(max(b[3] - b[1] for b in boxes) + 6), max_h)
     xs, ys, gates = [], [], []
     for p, (x0, y0, x1, y1) in zip(pieces, boxes):
-        left = _floor_even((x0 + x1) / 2 - width / 2)
-        top = _floor_even((y0 + y1) / 2 - height / 2)
-        xs.append(max(0, min(left, _floor_even(display_w - width))))
-        ys.append(max(0, min(top, _floor_even(display_h - height))))
+        xs.append(_cover_origin(x0, x1, width, display_w))
+        ys.append(_cover_origin(y0, y1, height, display_h))
         gates.append((p["start_sec"] + start_time - half, p["end_sec"] + start_time - half))
     return MaskLayout(width, height, xs, ys, gates)
 

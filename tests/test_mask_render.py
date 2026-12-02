@@ -11,7 +11,9 @@ import pytest
 from app.core.editor import normalize_cuts, render_clean_video
 from app.core.ffmpeg import probe_frame_times, probe_video
 from app.core.mask_render import build_mask_chain, effect_filter, layout_mask
-from tests.mask_video import SIZE, make_text_video
+from app.core.mask_track import build_track
+from app.schemas import Finding
+from tests.mask_video import SIZE, make_text_video, model_samples
 from tests.media import has_encoder
 
 cv2 = pytest.importorskip("cv2")
@@ -44,6 +46,21 @@ def _chain(masks) -> tuple[list[str], str]:
     )
 
 
+def _assert_block_covers(pieces: list[dict], display_w: int, display_h: int) -> None:
+    ordered = sorted(pieces, key=lambda item: item["start_sec"])
+    layout = layout_mask({"pieces": ordered}, display_w, display_h, 0.0, 0.0)
+    assert layout is not None
+    assert layout.width % 2 == 0 and layout.height % 2 == 0
+    for piece, left, top in zip(ordered, layout.xs, layout.ys):
+        x0 = math.floor(piece["x"] * display_w)
+        y0 = math.floor(piece["y"] * display_h)
+        x1 = min(display_w, math.ceil((piece["x"] + piece["w"]) * display_w))
+        y1 = min(display_h, math.ceil((piece["y"] + piece["h"]) * display_h))
+        assert left % 2 == 0 and top % 2 == 0
+        assert left <= x0 and x1 <= left + layout.width
+        assert top <= y0 and y1 <= top + layout.height
+
+
 def test_layout_block_covers_every_piece():
     rng = random.Random(0)
     pieces = []
@@ -60,15 +77,20 @@ def test_layout_block_covers_every_piece():
                 "h": height,
             }
         )
-    layout = layout_mask({"pieces": pieces}, SIZE[0], SIZE[1], 0.0, 0.0)
-    assert layout is not None
-    for piece, left, top in zip(pieces, layout.xs, layout.ys):
-        x0 = math.floor(piece["x"] * SIZE[0])
-        y0 = math.floor(piece["y"] * SIZE[1])
-        x1 = min(SIZE[0], math.ceil((piece["x"] + piece["w"]) * SIZE[0]))
-        y1 = min(SIZE[1], math.ceil((piece["y"] + piece["h"]) * SIZE[1]))
-        assert left <= x0 and x1 <= left + layout.width
-        assert top <= y0 and y1 <= top + layout.height
+    # 贴边、奇数像素宽高。块取偶之后仍要盖住框。
+    pieces.extend(
+        [
+            {"start_sec": 50, "end_sec": 50.5, "x": 0.0, "y": 0.0, "w": 15 / SIZE[0], "h": 13 / SIZE[1]},
+            {"start_sec": 51, "end_sec": 51.5, "x": (SIZE[0] - 21) / SIZE[0], "y": (SIZE[1] - 17) / SIZE[1], "w": 21 / SIZE[0], "h": 17 / SIZE[1]},
+            {"start_sec": 52, "end_sec": 52.5, "x": 10 / SIZE[0], "y": 7 / SIZE[1], "w": 15 / SIZE[0], "h": 13 / SIZE[1]},
+        ]
+    )
+    _assert_block_covers(pieces, SIZE[0], SIZE[1])
+    inset = [
+        {"start_sec": 0, "end_sec": 0.5, "x": 3 / 641, "y": 3 / 361, "w": 15 / 641, "h": 13 / 361},
+        {"start_sec": 1, "end_sec": 1.5, "x": 600 / 641, "y": 320 / 361, "w": 21 / 641, "h": 17 / 361},
+    ]
+    _assert_block_covers(inset, 641, 361)
 
 
 def test_layout_numbers_are_even():
@@ -194,6 +216,67 @@ def _assert_hidden(source_frames, output_frames, truth, piece: dict) -> None:
         assert _mean_abs(outside, after) < 4
 
 
+async def test_tracked_mosaic_hides_shifted_moving_text(tmp_path):
+    _require_encoder()
+    source = tmp_path / "source.mp4"
+    truth = make_text_video(source, "move")
+    probe = await probe_video(source)
+    frame_times = await probe_frame_times(source, probe.start_time)
+    boxes = model_samples(truth, fps=1.0, shifted=1)
+    track = await build_track(
+        source,
+        Finding(
+            time_range="00:02-00:05",
+            category="价格",
+            source="画面",
+            text="99.9",
+            position="画面中",
+            confidence="确定",
+            reason="看见价格",
+            start_sec=2,
+            end_sec=5,
+            boxes=boxes,
+        ),
+        probe=probe,
+        frame_times=frame_times,
+        sample_fps=1.0,
+    )
+    assert track is not None and track.method == "tracked"
+    output = tmp_path / "clean.mp4"
+    await render_clean_video(
+        source,
+        output,
+        [(0.0, probe.duration)],
+        probe,
+        frame_times,
+        masks=[
+            {
+                "id": "m1",
+                "enabled": True,
+                "style": "mosaic",
+                "sticker": None,
+                "pieces": [
+                    {
+                        "start_sec": piece.start_sec,
+                        "end_sec": piece.end_sec,
+                        "x": piece.x,
+                        "y": piece.y,
+                        "w": piece.w,
+                        "h": piece.h,
+                    }
+                    for piece in track.pieces
+                ],
+            }
+        ],
+    )
+    original = _read_gray(source)
+    rendered = _read_gray(output)
+    for index, (box, opacity) in enumerate(truth):
+        if box is None or opacity < 0.6:
+            continue
+        assert _mean_abs(original[index], rendered[index], box) > 10
+
+
 async def test_mosaic_hides_the_text_on_every_frame(tmp_path):
     source = tmp_path / "source.mp4"
     truth = make_text_video(source, "static")
@@ -311,3 +394,43 @@ async def test_three_hundred_pieces_render(tmp_path, monkeypatch):
     assert output.is_file()
     assert recorded
     assert all(len(str(part)) <= 2000 for cmd in recorded for part in cmd)
+
+
+def test_merged_pieces_never_overlap():
+    from app.core.mask_track import merge_mask_list
+
+    def _box(x):
+        return {"x": x, "y": 0.1, "w": 0.2, "h": 0.1}
+
+    first = {
+        "pieces": [
+            dict(_box(0.1), start_sec=0.0, end_sec=2.0),
+            dict(_box(0.1), start_sec=2.0, end_sec=4.0),
+        ]
+    }
+    second = {
+        "pieces": [
+            dict(_box(0.3), start_sec=1.0, end_sec=3.0),
+            dict(_box(0.1), start_sec=2.0, end_sec=4.0),
+        ]
+    }
+    merged = merge_mask_list([first, second])
+    assert len(merged) == 1
+    pieces = sorted(merged[0]["pieces"], key=lambda item: item["start_sec"])
+    for earlier, later in zip(pieces, pieces[1:]):
+        assert later["start_sec"] >= earlier["end_sec"] - 1e-6
+
+
+def test_layout_clamps_overlapping_gates():
+    mask = {
+        "pieces": [
+            {"start_sec": 0.0, "end_sec": 2.0, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.1},
+            {"start_sec": 1.0, "end_sec": 3.0, "x": 0.5, "y": 0.5, "w": 0.2, "h": 0.1},
+        ]
+    }
+    layout = layout_mask(mask, 640, 360, 0.0, 0.0)
+    assert layout is not None
+    gates = sorted(layout.gates)
+    for earlier, later in zip(gates, gates[1:]):
+        assert later[0] >= earlier[1] - 1e-6
+    assert gates[1][0] == pytest.approx(2.0)

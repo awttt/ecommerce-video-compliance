@@ -20,6 +20,12 @@ $Python = Join-Path $Root ".venv\Scripts\python.exe"
 & $Python -m pip install --upgrade pip
 & $Python -m pip install -r requirements.txt pyinstaller
 
+# 本地 OCR 模型：复制 rapidocr 自带的 ONNX。没有模型时运行时会降级，所以这里只警告。
+& $Python scripts\fetch_ocr_models.py
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "没有复制到 OCR 模型，打包后的本地读字会降级。"
+}
+
 Push-Location frontend
 npm install
 npm run build

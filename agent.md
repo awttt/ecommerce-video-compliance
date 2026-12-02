@@ -35,7 +35,7 @@
 | 底在动时的单帧贴字 | `app/core/motion.py`。没装 numpy / opencv 时跳过，只用 `app/core/flash.py` 的亮度比较 |
 | 相邻命中收成一条 | `app/core/aggregate.py`。合并键是类别 + 来源 + 原文。画面价格会把同一处的不同读法收成一档，例如「5.55元」和「5.55元3把」。画面间隙不超过 `PICTURE_GAP`（2 秒）就接上；口播间隙超过 `MERGE_EPSILON`（0.08 秒）就断开 |
 | 自动剪辑 | `app/core/editor.py` 的 `plan_speech_cuts`；句子单元 `app/core/sentences.py`；音频切点 `app/core/speech_bounds.py`；调用在 `manager.plan_edit` |
-| 画面遮挡 | 坐标 `app/core/bbox.py`，轨迹 `app/core/mask_track.py`，滤镜 `app/core/mask_render.py`，界面 `frontend/src/MaskOverlay.tsx`、`MaskPanel.tsx` |
+| 画面遮挡 | 坐标 `app/core/bbox.py`，本地 OCR `app/core/ocr.py`，整片文字索引 `app/core/text_index.py`，轨迹 `app/core/mask_track.py`，滤镜 `app/core/mask_render.py`，界面 `frontend/src/MaskOverlay.tsx`、`MaskPanel.tsx` |
 | 任务队列、设置、取消、导出 | `app/services/manager.py` |
 | HTTP 接口 | `app/api/routes.py`。字段定义在 `app/schemas.py` |
 | 历史和迁移 | `app/db.py`。加列走 `_ensure_columns`，不要靠删库 |
@@ -87,7 +87,7 @@
 ## 画面遮挡
 
 - 画面模型在每条命中返回 `框`（0–1000 千分比）。`bbox.py` 统一成相对显示后整帧的 0–1 小数。闪帧放大图按 `Frame.crop` 映射回整帧。面积在贴回整帧之后再检查。
-- 轨迹：模型框附近找笔画收紧，再模板匹配逐帧跟踪，出现和消失各多盖 2 帧，然后压成位置不变的分段（段内取并集，最多 300 段）。没有 opencv 或模板太平时退回 `model_only`。
+- 轨迹：先看整片文字索引。`plan_edit` 每条任务扫一次全片（默认 8 FPS），把逐帧文字框串成文本轨，缓存到 `data/text_index/{job_id}.json.gz`；命中按「原文相似度 + 时间重叠 + 位置」匹配到轨，逐帧框直接作为遮挡几何，`method = "ocr"`。索引没命中时退回原来的模板跟踪（模型框附近找笔画收紧，再逐帧匹配，`method = "tracked"`）；两者都不可用退回 `model_only`。出现和消失各多盖 2 帧，然后压成位置不变的分段（段内取并集，最多 300 段）。OCR 只在本机读字，是否违规仍由画面模型判断。
 - 渲染：每条遮挡一个固定大小的块，`crop` 加效果再 `overlay`。位置和 `enable` 用分段表达式。分段很多时把相加折成平衡树，因为求值栈大约只有 100 层，平铺超过约 99 段会报无法分配内存。先遮挡，再按保留段 `trim` / `concat`。滤镜图写文件传给 ffmpeg（老版本 `-filter_complex_script`，7.0 以后 `-/filter_complex`）。同一条遮挡的分段不能重叠。滤镜坐标取偶数。
 - 贴纸：内置灰、黑、白三种纯色块。上传 PNG 不超过 2 MB，存 `data/stickers/{sha1}.png`。贴纸下面垫马赛克。
 - 接口：`GET/PUT /jobs/{id}/masks`、`POST/GET /stickers`、`GET /stickers/{id}`。`boxes`、`method_start`、`unit_text` 和遮挡都不进 8 列导出。遮挡保存的防抖计时器和删除段保存的计时器分开，不要共用。

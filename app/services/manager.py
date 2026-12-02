@@ -36,7 +36,16 @@ from app.core.relay import (
 )
 from app.logging_setup import redact
 from app.core.editor import cuttable_findings, keeps_for, normalize_cuts, plan_speech_cuts, render_clean_video
-from app.core.mask_track import build_track, merge_mask_list
+from app.core import ocr
+from app.core.mask_track import build_track, build_track_from_index, merge_mask_list
+from app.core.text_index import (
+    TextTrack,
+    build_index,
+    cache_path as text_index_path,
+    index_key,
+    load_index,
+    save_index,
+)
 from app.core.ffmpeg import (
     FFmpegError,
     extract_strip,
@@ -92,6 +101,9 @@ from app.schemas import (
 log = logging.getLogger(__name__)
 
 TERMINAL = {"done", "failed", "cancelled"}
+# 整片文字索引的扫描帧率，和 text_index.build_index 的默认值保持一致
+SCAN_FPS = 8.0
+INDEX_MESSAGE_INTERVAL = 0.5
 _MAX_QUEUE = 20
 _RELAY_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 _strip_locks: dict[str, asyncio.Lock] = {}
@@ -2032,6 +2044,10 @@ class JobManager:
         _strip_locks.pop(job_id, None)
         for path in exports_dir().glob(f"{job_id}_*"):
             path.unlink(missing_ok=True)
+        try:
+            text_index_path(job_id).unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("删除文字索引缓存失败：%s", exc)
 
     async def export(self, job_id: str, fmt: str) -> Path:
         state = await self.get(job_id)
@@ -2079,6 +2095,30 @@ class JobManager:
             raise RuntimeError("原视频不存在，无法剪辑")
         return state, source
 
+    async def _text_index(self, job_id: str, source: Path, probe, state: JobState) -> list[TextTrack] | None:
+        """读缓存的整片文字索引；没有就扫一遍并落盘。进度只更新提示文字，不动进度条。"""
+        key = index_key(source, SCAN_FPS)
+        cached = load_index(job_id, key=key)
+        if cached is not None:
+            return cached
+        state.message = "正在建立文字索引"
+        self._publish(state)
+        last = [0.0]
+
+        def progress(done: int, total: int) -> None:
+            now = time.monotonic()
+            if done < total and now - last[0] < INDEX_MESSAGE_INTERVAL:
+                return
+            last[0] = now
+            percent = 100 if total <= 0 else min(100, int(done * 100 / total))
+            state.message = f"正在建立文字索引 {percent}%"
+            self._publish(state)
+
+        tracks = await build_index(source, probe, fps=SCAN_FPS, progress=progress)
+        if tracks:
+            save_index(job_id, tracks, key=key)
+        return tracks
+
     async def plan_edit(self, job_id: str, padding_sec: float) -> JobState:
         state, source = await self._editable(job_id)
         usable = cuttable_findings(state.findings)
@@ -2108,15 +2148,33 @@ class JobManager:
         masks: list[dict] = []
         unlocated: list[dict] = []
         pictures = [item for item in usable if item.source == "画面"]
+        index_tracks: list[TextTrack] | None = None
+        if pictures and ocr.available():
+            try:
+                index_tracks = await self._text_index(job_id, source, probe, state)
+            except Exception as exc:
+                log.warning("文字索引不可用，退回模板跟踪：%s", exc)
+                index_tracks = None
         for finding in pictures:
-            track = await build_track(
-                source,
-                finding,
-                probe=probe,
-                frame_times=frame_times,
-                sample_fps=state.fps,
-                margin_sec=margin,
-            )
+            track = None
+            if index_tracks:
+                track = build_track_from_index(
+                    index_tracks,
+                    finding,
+                    probe=probe,
+                    frame_times=frame_times,
+                    sample_fps=state.fps,
+                    margin_sec=margin,
+                )
+            if track is None:
+                track = await build_track(
+                    source,
+                    finding,
+                    probe=probe,
+                    frame_times=frame_times,
+                    sample_fps=state.fps,
+                    margin_sec=margin,
+                )
             if track is None:
                 unlocated.append(
                     {

@@ -37,6 +37,11 @@ if (console_dist / "index.html").is_file():
 datas += collect_data_files("webview")
 datas += collect_data_files("certifi")
 
+# 本地 OCR 模型随安装包分发。没有模型时 OCR 自动降级，不影响打包。
+_ocr_models = ROOT / "app" / "assets" / "ocr"
+if _ocr_models.is_dir() and any(_ocr_models.glob("*.onnx")):
+    datas.append((str(_ocr_models), "app/assets/ocr"))
+
 # 收集 OpenCV 和 NumPy 的数据文件和动态库
 try:
     datas += collect_data_files("cv2")
@@ -66,6 +71,13 @@ try:
     ]
 except Exception:
     pass
+
+# 本地 OCR 的 Python 包。没装时 collect_submodules 返回空，打包照常进行。
+for _ocr_package in ("rapidocr", "rapidocr_onnxruntime"):
+    try:
+        hidden += collect_submodules(_ocr_package)
+    except Exception:
+        pass
 
 hidden += [
     "aiosqlite",
