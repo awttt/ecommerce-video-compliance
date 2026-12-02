@@ -25,6 +25,25 @@ class DesktopApi:
 
         return save_generated_image(url, filename, choose_path=choose)
 
+    def take_dropped_paths(self) -> list[dict]:
+        from app.core.origin import take_native_drop_paths
+
+        return take_native_drop_paths()
+
+    def note_drop(self, event=None) -> None:
+        """Windows 把拖放事件传进来时，原路径已经由桌面壳记下。这里不用事件内容。"""
+        return None
+
+    def choose_import_paths(self) -> dict:
+        from app.core.origin import choose_import_paths, expand_import_paths
+
+        selected = choose_import_paths()
+        files, error = expand_import_paths(selected)
+        return {
+            "files": [{"path": str(path), "label": label} for path, label in files],
+            "error": error,
+        }
+
 
 def choose_download_folder() -> object:
     """打开系统的选择文件夹窗口。用户取消时返回空。"""
@@ -47,6 +66,9 @@ def _save_window():
 
 
 def create_desktop_window(webview_module, start_url: str):
+    from app.core.origin import enable_native_drop_paths
+
+    enable_native_drop_paths()
     return webview_module.create_window(
         "御镜视频审核系统",
         start_url,

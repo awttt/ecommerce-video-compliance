@@ -23,6 +23,14 @@ from app.core.editor import EditorError
 from app.core.output_save import rendered_output_file, save_rendered_video
 from app.core.updates import UpdateError, get_updates
 from app.core.ffmpeg import FFmpegError, ffmpeg_available, resolve_bin
+from app.core.origin import (
+    choose_import_paths,
+    desktop_available,
+    expand_import_paths,
+    is_app_copy,
+    remember_origin,
+    take_native_drop_paths,
+)
 from app.core.relay import RelayError
 from app.paths import data_dir, exports_dir, video_dir
 from app.paths import safe_filename
@@ -159,6 +167,28 @@ def open_in_file_manager(path: Path) -> None:
     subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def reveal_in_file_manager(path: Path) -> None:
+    """打开文件所在目录，并选中这个文件。"""
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    if sys.platform == "win32":
+        # explorer 的 /select 和路径必须写在同一个参数里。
+        subprocess.Popen(["explorer", f"/select,{path}"])
+        return
+    if sys.platform == "darwin":
+        subprocess.Popen(
+            ["open", "-R", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+    subprocess.Popen(
+        ["xdg-open", str(path.parent)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 @router.get("/update")
 async def update_status(refresh: int = 0) -> dict:
     center = get_updates()
@@ -184,6 +214,7 @@ async def health(request: Request) -> dict:
         "data_dir": str(data_dir()),
         "ffmpeg": ffmpeg_available(),
         "mcp": bool(getattr(request.app.state, "mcp_ready", False)),
+        "desktop": desktop_available(),
     }
     if payload["ffmpeg"]:
         payload["ffmpeg_path"] = resolve_bin("ffmpeg")
@@ -373,13 +404,20 @@ async def cancel_recharge_order(order_id: int) -> RechargeOrder:
         raise _account_call(exc) from exc
 
 
+class ImportRequest(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=_MAX_BATCH)
+    fps: float | None = None
+    concurrency: int | None = None
+
+
 @router.post("/jobs", response_model=JobPublic, response_model_by_alias=True, dependencies=[Depends(require_login)])
 async def create_job(
     file: UploadFile = File(...),
     fps: float | None = Form(default=None),
     concurrency: int | None = Form(default=None),
+    origin_path: str = Form(default=""),
 ) -> JobPublic:
-    return await _accept_upload(file, fps, concurrency)
+    return await _accept_upload(file, fps, concurrency, origin_path)
 
 
 @router.post("/jobs/batch", response_model=BatchCreated, response_model_by_alias=True, dependencies=[Depends(require_login)])
@@ -387,6 +425,7 @@ async def create_jobs(
     files: list[UploadFile] = File(...),
     fps: float | None = Form(default=None),
     concurrency: int | None = Form(default=None),
+    origin_path: list[str] | None = Form(default=None),
 ) -> BatchCreated:
     if not files:
         raise HTTPException(status_code=400, detail="请选择视频")
@@ -394,9 +433,11 @@ async def create_jobs(
         raise HTTPException(status_code=400, detail="一次最多上传 20 个视频")
     jobs: list[JobPublic] = []
     errors: list[BatchFileError] = []
-    for file in files:
+    origins = origin_path or []
+    for index, file in enumerate(files):
+        origin = origins[index] if index < len(origins) else ""
         try:
-            jobs.append(await _accept_upload(file, fps, concurrency))
+            jobs.append(await _accept_upload(file, fps, concurrency, origin))
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
             errors.append(BatchFileError(filename=file.filename or "", detail=detail))
@@ -405,7 +446,62 @@ async def create_jobs(
     return BatchCreated(jobs=jobs, errors=errors)
 
 
-async def _accept_upload(file: UploadFile, fps: float | None, concurrency: int | None) -> JobPublic:
+@router.post("/jobs/import", response_model=BatchCreated, response_model_by_alias=True, dependencies=[Depends(require_login)])
+async def import_jobs(body: ImportRequest) -> BatchCreated:
+    if body.fps is not None and not 0.5 <= body.fps <= 2:
+        raise HTTPException(status_code=400, detail="抽帧 FPS 需要在 0.5 到 2 之间")
+    if body.concurrency is not None and not 1 <= body.concurrency <= MAX_CONCURRENCY:
+        raise HTTPException(status_code=400, detail=f"并发数需要在 1 到 {MAX_CONCURRENCY} 之间")
+    selected, notice = expand_import_paths(body.paths)
+    if not selected:
+        raise HTTPException(status_code=400, detail=notice or "没有可导入的视频")
+    jobs: list[JobPublic] = []
+    errors: list[BatchFileError] = []
+    for src, _label in selected:
+        try:
+            jobs.append(await _import_local(src, body.fps, body.concurrency))
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+            errors.append(BatchFileError(filename=src.name, detail=detail))
+    if not jobs and errors:
+        raise HTTPException(status_code=400, detail=errors[0].detail)
+    return BatchCreated(jobs=jobs, errors=errors)
+
+
+async def _import_local(src: Path, fps: float | None, concurrency: int | None) -> JobPublic:
+    filename = safe_filename(src.name)
+    job_id = uuid.uuid4().hex
+    directory = video_dir(job_id)
+    dest = directory / filename
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copyfile(src, dest)
+        state = await get_manager().create_job(
+            dest,
+            filename,
+            job_id=job_id,
+            fps=fps,
+            concurrency=concurrency,
+            origin_path=str(src.resolve()),
+        )
+    except BusyError as exc:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AuthRequired as exc:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except Exception as exc:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=str(exc)[:300]) from exc
+    return state.to_public()
+
+
+async def _accept_upload(
+    file: UploadFile,
+    fps: float | None,
+    concurrency: int | None,
+    origin_path: str = "",
+) -> JobPublic:
     filename = safe_filename(file.filename or "video.mp4")
     if Path(filename).suffix.lower() not in _ALLOWED:
         raise HTTPException(status_code=400, detail=f"不支持的视频格式：{filename}")
@@ -425,6 +521,7 @@ async def _accept_upload(file: UploadFile, fps: float | None, concurrency: int |
             job_id=job_id,
             fps=fps,
             concurrency=concurrency,
+            origin_path=remember_origin(file.filename or filename, origin_path),
         )
     except BusyError as exc:
         shutil.rmtree(directory, ignore_errors=True)
@@ -729,8 +826,54 @@ async def get_sticker(sticker_id: str) -> FileResponse:
     return FileResponse(path, media_type="image/png")
 
 
+def _original_video(state) -> Path:
+    origin = (state.origin_path or "").strip()
+    if origin:
+        path = Path(origin)
+        if path.is_file():
+            return path
+        raise HTTPException(status_code=404, detail="原来的视频已经不在导入时的位置")
+    source = Path(state.source_path)
+    if source.is_file() and not is_app_copy(source, state.id):
+        return source
+    raise HTTPException(status_code=404, detail="没有记下导入时的位置。重新导入后才能打开原来的文件夹")
+
+
+@router.post("/jobs/{job_id}/reveal", dependencies=[Depends(require_login)])
+async def reveal_job_video(job_id: str) -> dict:
+    state = await _state(job_id)
+    path = _original_video(state)
+    try:
+        reveal_in_file_manager(path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="原来的视频已经不在导入时的位置") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"无法打开文件夹：{exc}") from exc
+    return {"path": str(path)}
+
+
 class OpenDirRequest(BaseModel):
     target: str = Field(default="exports", pattern="^(exports|data)$")
+
+
+@router.post("/system/dropped-paths", dependencies=[Depends(require_login)])
+async def dropped_paths() -> dict:
+    """取走桌面窗口刚记下的拖放路径。审核页在 iframe 里，调用不到 pywebview。"""
+    paths = await asyncio.to_thread(take_native_drop_paths)
+    return {"paths": paths}
+
+
+@router.post("/system/choose-import", dependencies=[Depends(require_login)])
+async def choose_import() -> dict:
+    """在桌面窗口里打开文件和文件夹选择。没有窗口时不弹对话框。"""
+    if not desktop_available():
+        return {"files": [], "error": ""}
+    selected = await asyncio.to_thread(choose_import_paths)
+    files, error = expand_import_paths(selected)
+    return {
+        "files": [{"path": str(path), "label": label} for path, label in files],
+        "error": error,
+    }
 
 
 @router.post("/system/open-dir", dependencies=[Depends(require_login)])

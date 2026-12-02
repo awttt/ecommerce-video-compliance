@@ -564,9 +564,152 @@ def test_feature_routes_require_login():
         saved = client.post("/api/jobs/" + "a" * 32 + "/output/save")
         assert saved.status_code == 401
         assert saved.json()["detail"] == "请先登录"
+        revealed = client.post(f"/api/jobs/{'a' * 32}/reveal")
+        assert revealed.status_code == 401
+        assert revealed.json()["detail"] == "请先登录"
+        imported = client.post("/api/jobs/import", json={"paths": ["/tmp/none.mp4"]})
+        assert imported.status_code == 401
+        assert imported.json()["detail"] == "请先登录"
+        dropped = client.post("/api/system/dropped-paths")
+        assert dropped.status_code == 401
+        assert dropped.json()["detail"] == "请先登录"
+        choose = client.post("/api/system/choose-import")
+        assert choose.status_code == 401
+        assert choose.json()["detail"] == "请先登录"
         assert client.get("/api/queue").status_code == 401
         assert client.post("/api/queue/pause").status_code == 401
         assert client.post("/api/queue/resume").status_code == 401
         assert client.delete("/api/jobs").status_code == 401
         sign_in()
         assert client.get("/api/jobs").status_code == 200
+
+
+def test_reveal_opens_the_import_folder_not_the_local_copy(monkeypatch, tmp_path):
+    monkeypatch.setenv("EVC_INLINE_JOBS", "1")
+    seen: list[Path] = []
+
+    def fake_reveal(path: Path) -> None:
+        seen.append(path)
+
+    monkeypatch.setattr("app.api.routes.reveal_in_file_manager", fake_reveal)
+    original = tmp_path / "导入" / "片子.mp4"
+    original.parent.mkdir()
+    original.write_bytes(b"original-bytes")
+    with TestClient(create_app()) as client:
+        sign_in()
+        copied = client.post(
+            "/api/jobs",
+            files={"file": ("片子.mp4", b"not a video", "video/mp4")},
+        )
+        assert copied.status_code == 200, copied.text
+        copied_id = copied.json()["id"]
+        forgotten = client.post(f"/api/jobs/{copied_id}/reveal")
+        assert forgotten.status_code == 404
+        assert forgotten.json()["detail"] == "没有记下导入时的位置。重新导入后才能打开原来的文件夹"
+        assert seen == []
+
+        created = client.post(
+            "/api/jobs",
+            files={"file": ("片子.mp4", b"not a video", "video/mp4")},
+            data={"origin_path": str(original)},
+        )
+        assert created.status_code == 200, created.text
+        job_id = created.json()["id"]
+        opened = client.post(f"/api/jobs/{job_id}/reveal")
+        assert opened.status_code == 200, opened.text
+        assert Path(opened.json()["path"]) == original.resolve()
+        assert seen == [original.resolve()]
+        assert "videos" in str(get_manager()._jobs[job_id].source_path)
+        assert Path(get_manager()._jobs[job_id].source_path) != original.resolve()
+        original.unlink()
+        missing = client.post(f"/api/jobs/{job_id}/reveal")
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "原来的视频已经不在导入时的位置"
+        assert seen == [original.resolve()]
+
+
+def test_import_records_the_original_folder(monkeypatch, tmp_path):
+    monkeypatch.setenv("EVC_INLINE_JOBS", "1")
+    folder = tmp_path / "素材"
+    folder.mkdir()
+    video = folder / "口播.mp4"
+    video.write_bytes(b"abc")
+    seen: list[Path] = []
+    monkeypatch.setattr("app.api.routes.reveal_in_file_manager", lambda path: seen.append(Path(path)))
+    with TestClient(create_app()) as client:
+        sign_in()
+        created = client.post("/api/jobs/import", json={"paths": [str(folder)], "fps": 1, "concurrency": 1})
+        assert created.status_code == 200, created.text
+        body = created.json()
+        assert [item["filename"] for item in body["jobs"]] == ["口播.mp4"]
+        opened = client.post(f"/api/jobs/{body['jobs'][0]['id']}/reveal")
+        assert opened.status_code == 200, opened.text
+        assert Path(opened.json()["path"]) == video.resolve()
+        assert seen == [video.resolve()]
+
+
+def test_iframe_import_reads_paths_from_the_desktop_process(monkeypatch, tmp_path):
+    folder = tmp_path / "素材"
+    folder.mkdir()
+    video = folder / "片子.mp4"
+    video.write_bytes(b"abc")
+    opened: list[str] = []
+
+    monkeypatch.setattr(
+        "app.api.routes.take_native_drop_paths",
+        lambda: [{"path": str(video), "kind": "file"}, {"path": str(folder), "kind": "dir"}],
+    )
+    monkeypatch.setattr("app.api.routes.choose_import_paths", lambda: opened.append("panel") or [str(folder)])
+    monkeypatch.setattr("app.api.routes.desktop_available", lambda: True)
+    with TestClient(create_app()) as client:
+        sign_in()
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["desktop"] is True
+        dropped = client.post("/api/system/dropped-paths")
+        assert dropped.status_code == 200, dropped.text
+        assert dropped.json()["paths"][0]["path"] == str(video)
+        picked = client.post("/api/system/choose-import")
+        assert picked.status_code == 200, picked.text
+        assert picked.json()["error"] == ""
+        assert picked.json()["files"] == [{"path": str(video.resolve()), "label": "素材/片子.mp4"}]
+        assert opened == ["panel"]
+        monkeypatch.setattr("app.api.routes.desktop_available", lambda: False)
+        closed = client.post("/api/system/choose-import")
+        assert closed.status_code == 200, closed.text
+        assert closed.json() == {"files": [], "error": ""}
+        assert opened == ["panel"]
+        assert client.get("/api/health").json()["desktop"] is False
+
+
+def test_reveal_in_file_manager_selects_the_file(monkeypatch, tmp_path):
+    from app.api import routes
+
+    video = tmp_path / "片子.mp4"
+    video.write_bytes(b"x")
+    calls: list[list[str]] = []
+
+    def fake_popen(command, **kwargs):
+        calls.append(list(command))
+        return None
+
+    monkeypatch.setattr(routes.subprocess, "Popen", fake_popen)
+
+    monkeypatch.setattr(routes.sys, "platform", "darwin")
+    routes.reveal_in_file_manager(video)
+    assert calls == [["open", "-R", str(video)]]
+
+    calls.clear()
+    monkeypatch.setattr(routes.sys, "platform", "win32")
+    routes.reveal_in_file_manager(video)
+    assert calls == [["explorer", f"/select,{video}"]]
+
+    calls.clear()
+    monkeypatch.setattr(routes.sys, "platform", "linux")
+    routes.reveal_in_file_manager(video)
+    assert calls == [["xdg-open", str(video.parent)]]
+
+    missing = tmp_path / "gone.mp4"
+    with pytest.raises(FileNotFoundError):
+        routes.reveal_in_file_manager(missing)
+    assert calls == [["xdg-open", str(video.parent)]]

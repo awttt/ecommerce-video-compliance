@@ -102,7 +102,7 @@
 
 路由前缀 `/api`。任务 id 是 32 位小写十六进制。
 
-- `GET /health`
+- `GET /health`。有桌面窗口时带 `desktop: true`
 - `GET /settings`，`PUT /settings`
 - `POST /jobs` 单文件字段名 `file`。`POST /jobs/batch` 字段名 `files`，一次最多 20 个。非法文件记在 `errors` 里，不要因此丢掉同批里的合法文件。
 - `GET /jobs`，`GET /jobs/{id}`，`GET /jobs/{id}/events`
@@ -116,6 +116,9 @@
 - `GET /jobs/{id}/masks`，`PUT /jobs/{id}/masks`。保存时把同一条遮挡里重叠的分段收成不重叠
 - `POST /stickers`，multipart 字段 `file`，只收不超过 2 MB 的 PNG
 - `GET /stickers`，`GET /stickers/{id}` 返回 `image/png`
+- `POST /jobs/{id}/reveal` 在系统文件管理器里打开导入时的原视频并选中它，不是 `data/videos` 里的副本。桌面拖放和选择窗口会把原路径记在任务的 `origin_path`。审核页在控制台 iframe 里看不到 `pywebview`，拖放路径用 `POST /system/dropped-paths` 取走，点击选择用 `POST /system/choose-import`。没有桌面窗口时选择接口返回空列表，不弹对话框。命令行和文件夹扫描直接用原文件，也走这条。没记下位置返回 404「没有记下导入时的位置。重新导入后才能打开原来的文件夹」；原文件后来不见了返回「原来的视频已经不在导入时的位置」。macOS 用 `open -R`，Windows 用资源管理器的选择，Linux 打开所在目录。不接受客户端临时传入的路径
+- `POST /jobs/import` 正文 `{paths, fps?, concurrency?}`。`paths` 是本机文件或文件夹，展开后复制进任务目录，并记下原路径。一次最多 20 个视频
+- `POST /system/dropped-paths` 取走并清空这次拖放记下的原路径。`POST /system/choose-import` 打开本机选择窗口，返回 `{files: [{path, label}], error}`
 - `POST /system/open-dir`，打开 `exports` 或 `data`
 
 允许的上传扩展名：mp4、mov、mkv、avi、webm、m4v、flv、wmv、mpeg、mpg、ts。单文件最大 2GB。队列满返回 409。

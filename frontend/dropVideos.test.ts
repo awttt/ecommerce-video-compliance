@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  assignOrigins,
   folderImportMessage,
   mergePicked,
   videosFromEntries,
@@ -89,6 +90,31 @@ test("merge stops at 20 and ignores videos already listed", () => {
   assert.equal(merged.duplicate, 1);
   assert.equal(merged.overflow, 3);
   assert.equal(merged.next.length, 20);
+});
+
+test("a bare filename dropped from one folder keeps that folder", () => {
+  const origins = assignOrigins(
+    [
+      { label: "1928ecca.mp4", name: "1928ecca.mp4" },
+      { label: "素材/子目录/口播.mov", name: "口播.mov" },
+    ],
+    [{ path: "/Users/me/素材", kind: "dir" }],
+  );
+  assert.deepEqual(origins, [
+    "/Users/me/素材/1928ecca.mp4",
+    "/Users/me/素材/子目录/口播.mov",
+  ]);
+});
+
+test("two folders do not guess a bare filename", () => {
+  const origins = assignOrigins(
+    [{ label: "片子.mp4", name: "片子.mp4" }],
+    [
+      { path: "/Users/me/甲", kind: "dir" },
+      { path: "/Users/me/乙", kind: "dir" },
+    ],
+  );
+  assert.deepEqual(origins, [""]);
 });
 
 test("folder import message explains how many were added", () => {

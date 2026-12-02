@@ -43,6 +43,7 @@ import {
   submitCompanyRules,
   clearQueue,
   createJobs,
+  importVideos,
   deleteAllJobs,
   deleteJob,
   downloadBatchExport,
@@ -57,6 +58,7 @@ import {
   retryFailedFrames,
   retrySpeech,
   openDir,
+  revealJob,
   saveRenderedVideo,
   planEdit,
   renderEdit,
@@ -76,6 +78,7 @@ import { MaskOverlay } from "./MaskOverlay";
 import { newManualMask } from "./maskGeometry";
 import {
   directoryEntries,
+  fillMissingOrigins,
   folderImportMessage,
   isVideoName,
   MAX_PICKED,
@@ -84,10 +87,11 @@ import {
   videosFromEntries,
   type PickedVideo,
 } from "./dropVideos";
+import { chooseNativeImport, desktopReady, noteDesktopAvailable, readNativeDrops } from "./desktop";
 import { batchElapsed, jobElapsed } from "./elapsed";
 import { FindingsTable, type FindingsTableHandle } from "./FindingsTable";
 import { findingKey } from "./findingsView";
-import { PREVIEW_DOCK_THRESHOLDS, shouldDockPreview } from "./previewDock";
+import { PREVIEW_DOCK_THRESHOLDS, nextDock } from "./previewDock";
 import { draftsFromPhrases, groupKey, phrasesFromDrafts, RULE_GROUPS } from "./ruleForm";
 import { diffCompanyRules } from "./ruleDiff";
 import { samePlan } from "./planDirty";
@@ -255,6 +259,7 @@ export function Shell() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [history, setHistory] = useState<Job[]>([]);
+  const [revealingId, setRevealingId] = useState("");
   const [job, setJob] = useState<Job | null>(null);
   const [retryingId, setRetryingId] = useState("");
   const [fps, setFps] = useState(1);
@@ -263,6 +268,8 @@ export function Shell() {
   const [picked, setPicked] = useState<PickedVideo[]>([]);
   const pickedRef = useRef<PickedVideo[]>([]);
   const directoryNamesRef = useRef<Set<string>>(new Set());
+  const pendingOriginsRef = useRef<Promise<void> | null>(null);
+  const [desktopImport, setDesktopImport] = useState(false);
   const overflowRef = useRef(0);
   const overflowTimer = useRef<number | null>(null);
   const dropRef = useRef<HTMLDivElement>(null);
@@ -346,6 +353,18 @@ export function Shell() {
 
   async function refreshHistory() {
     setHistory(await listJobs());
+  }
+
+  async function revealHistory(id: string) {
+    setRevealingId(id);
+    try {
+      await revealJob(id);
+      message.success("已在文件夹中选中这个视频");
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "无法打开文件夹");
+    } finally {
+      setRevealingId("");
+    }
   }
 
   async function retryFrames(id: string) {
@@ -736,36 +755,59 @@ export function Shell() {
   const uploadReady = Boolean(settings?.account_logged_in);
   const planDirty = !job?.edit_rendered || !samePlan(cuts, masks, job?.cuts ?? [], savedMasks);
   const stageRef = useRef<HTMLDivElement>(null);
+  const dockedRef = useRef(false);
+  const anchorRef = useRef<{ pageTop: number; height: number } | null>(null);
   const [dockWanted, setDockWanted] = useState(false);
+  const [pipPinned, setPipPinned] = useState(false);
   const [pipDismissed, setPipDismissed] = useState(false);
   const [dockHeight, setDockHeight] = useState<number | null>(null);
-  const pip = Boolean(mediaUrl) && dockWanted && !pipDismissed;
+  const pip = Boolean(mediaUrl) && (dockWanted || pipPinned) && !pipDismissed;
   useEffect(() => {
     const stage = stageRef.current;
+    dockedRef.current = false;
+    anchorRef.current = null;
     if (!stage || !mediaUrl) {
       setDockWanted(false);
+      setPipPinned(false);
       setDockHeight(null);
       return undefined;
     }
+    const apply = (live: { top: number; height: number; intersectionRatio: number }) => {
+      const next = nextDock(live, window.scrollY, dockedRef.current, anchorRef.current);
+      anchorRef.current = next.anchor;
+      if (next.docked === dockedRef.current) return;
+      dockedRef.current = next.docked;
+      setDockWanted(next.docked);
+      if (next.docked) {
+        setDockHeight((current) => current ?? Math.round(live.height));
+      } else {
+        setDockHeight(null);
+        setPipDismissed(false);
+      }
+    };
     const observer = new IntersectionObserver(
       ([entry]) => {
-        const wanted = shouldDockPreview({
+        apply({
           top: entry.boundingClientRect.top,
           height: entry.boundingClientRect.height,
           intersectionRatio: entry.intersectionRatio,
         });
-        setDockWanted(wanted);
-        if (wanted) {
-          setDockHeight((current) => current ?? Math.round(entry.boundingClientRect.height));
-        } else {
-          setDockHeight(null);
-          setPipDismissed(false);
-        }
       },
       { rootMargin: "-72px 0px 0px 0px", threshold: PREVIEW_DOCK_THRESHOLDS },
     );
     observer.observe(stage);
-    return () => observer.disconnect();
+    const onScroll = () => {
+      if (!dockedRef.current || !anchorRef.current) return;
+      const top = anchorRef.current.pageTop - window.scrollY;
+      apply({ top, height: anchorRef.current.height, intersectionRatio: 1 });
+    };
+    document.addEventListener("scroll", onScroll, { passive: true, capture: true });
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("scroll", onScroll, true);
+      dockedRef.current = false;
+      anchorRef.current = null;
+    };
   }, [mediaUrl, job?.id]);
 
   function commitPicked(next: PickedVideo[]) {
@@ -792,13 +834,50 @@ export function Shell() {
   }
 
   useEffect(() => {
+    let cancelled = false;
+    const mark = () => setDesktopImport(desktopReady());
+    getHealth()
+      .then((health) => {
+        if (cancelled) return;
+        noteDesktopAvailable(Boolean(health.desktop));
+        mark();
+      })
+      .catch(() => undefined);
+    const onReady = () => {
+      noteDesktopAvailable(true);
+      mark();
+    };
+    window.addEventListener("pywebviewready", onReady);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("pywebviewready", onReady);
+    };
+  }, []);
+
+  useEffect(() => {
     const node = dropRef.current;
     if (!node || !uploadReady) return undefined;
     let cancelled = false;
     // 捕获阶段先于内部的文件输入。先记下文件夹，等这一轮把同批的普通文件收完，再递归读目录。
+    const onClick = (event: MouseEvent) => {
+      if (!desktopImport) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void chooseNative();
+    };
     const onDrop = (event: DragEvent) => {
+      const dropped = readNativeDrops();
       const directories = directoryEntries(event.dataTransfer?.items);
-      if (directories.length === 0) return;
+      if (directories.length === 0) {
+        pendingOriginsRef.current = dropped
+          .then((paths) => {
+            if (!cancelled) commitPicked(fillMissingOrigins(pickedRef.current, paths));
+          })
+          .finally(() => {
+            pendingOriginsRef.current = null;
+          });
+        return;
+      }
       event.preventDefault();
       directoryNamesRef.current = new Set(directories.map((entry) => entry.name));
       window.setTimeout(() => {
@@ -806,29 +885,34 @@ export function Shell() {
         if (cancelled || uploadingRef.current || scanningRef.current) return;
         scanningRef.current = true;
         setScanning(true);
-        void videosFromEntries(directories)
-          .then((videos) => {
+        const reading = Promise.all([videosFromEntries(directories), dropped])
+          .then(([videos, paths]) => {
+            const pickedVideos = fillMissingOrigins(videos, paths);
             if (cancelled) return;
-            const merged = addIncoming(videos);
-            const notice = folderImportMessage(videos.length, merged);
+            const merged = addIncoming(pickedVideos);
+            const notice = folderImportMessage(pickedVideos.length, merged);
             message[notice.type](notice.text);
           })
           .catch(() => {
             if (!cancelled) message.error("读取文件夹失败");
           })
           .finally(() => {
+            pendingOriginsRef.current = null;
             scanningRef.current = false;
             if (!cancelled) setScanning(false);
           });
+        pendingOriginsRef.current = reading;
       }, 0);
     };
+    node.addEventListener("click", onClick, true);
     node.addEventListener("drop", onDrop, true);
     return () => {
       cancelled = true;
       scanningRef.current = false;
+      node.removeEventListener("click", onClick, true);
       node.removeEventListener("drop", onDrop, true);
     };
-  }, [message, uploadReady]);
+  }, [desktopImport, message, uploadReady]);
 
   async function changeQueue(pause: boolean) {
     if (queueAction) return;
@@ -889,29 +973,67 @@ export function Shell() {
     }
   }
 
+  async function chooseNative() {
+    if (!desktopImport || uploadingRef.current || scanningRef.current) return;
+    scanningRef.current = true;
+    setScanning(true);
+    try {
+      const result = await chooseNativeImport();
+      if (result.error) message.warning(result.error);
+      const incoming = result.files.map((item) => ({ label: item.label, originPath: item.path }));
+      if (incoming.length === 0) return;
+      const merged = addIncoming(incoming);
+      const notice = folderImportMessage(incoming.length, merged);
+      message[notice.type](notice.text);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "无法打开选择窗口");
+    } finally {
+      scanningRef.current = false;
+      setScanning(false);
+    }
+  }
+
   async function startBatch() {
     if (picked.length === 0) return;
+    if (pendingOriginsRef.current) await pendingOriginsRef.current;
+    const ready = pickedRef.current;
+    const uploads = ready.filter((item) => item.file);
+    const linked = ready.filter((item) => !item.file && item.originPath);
     const formData = new FormData();
-    picked.forEach((item) => formData.append("files", item.file));
+    uploads.forEach((item) => {
+      formData.append("files", item.file as File);
+      formData.append("origin_path", item.originPath || "");
+    });
     formData.append("fps", String(fps));
     formData.append("concurrency", String(concurrency));
     setUploading(true);
     try {
-      const created = await createJobs(formData);
+      const createdJobs: Job[] = [];
+      const createdErrors: { filename: string; detail: string }[] = [];
+      if (linked.length > 0) {
+        const imported = await importVideos(linked.map((item) => item.originPath || ""), fps, concurrency);
+        createdJobs.push(...imported.jobs);
+        createdErrors.push(...imported.errors);
+      }
+      if (uploads.length > 0) {
+        const created = await createJobs(formData);
+        createdJobs.push(...created.jobs);
+        createdErrors.push(...created.errors);
+      }
       commitPicked([]);
       setBatch((current) => {
-        const incoming = new Set(created.jobs.map((item) => item.id));
+        const incoming = new Set(createdJobs.map((item) => item.id));
         const older = current.filter((item) => !incoming.has(item.id) && !TERMINAL.includes(item.status));
-        return [...created.jobs, ...older];
+        return [...createdJobs, ...older];
       });
       setSource("media");
       setActiveKey("");
-      if (created.jobs[0]) setJob(created.jobs[0]);
-      if (created.errors.length > 0) {
-        message.warning(created.errors.map((item) => `${item.filename || "文件"}：${item.detail}`).join("；"));
+      if (createdJobs[0]) setJob(createdJobs[0]);
+      if (createdErrors.length > 0) {
+        message.warning(createdErrors.map((item) => `${item.filename || "文件"}：${item.detail}`).join("；"));
       }
-      if (created.jobs.length > 0) {
-        message.success(created.jobs.length > 1 ? `已加入队列，共 ${created.jobs.length} 个视频` : "已开始检测");
+      if (createdJobs.length > 0) {
+        message.success(createdJobs.length > 1 ? `已加入队列，共 ${createdJobs.length} 个视频` : "已开始检测");
       }
       refreshHistory().catch(() => undefined);
     } catch (error) {
@@ -919,6 +1041,18 @@ export function Shell() {
     } finally {
       setUploading(false);
     }
+  }
+
+  function togglePip() {
+    if (pip) {
+      setPipPinned(false);
+      if (dockWanted) setPipDismissed(true);
+      return;
+    }
+    const height = stageRef.current?.getBoundingClientRect().height;
+    if (height && height > 0) setDockHeight((current) => current ?? Math.round(height));
+    setPipDismissed(false);
+    setPipPinned(true);
   }
 
   function seekOriginal(sec: number, play = false) {
@@ -1204,6 +1338,7 @@ export function Shell() {
                 <Dragger
                   multiple
                   showUploadList={false}
+                  openFileDialogOnClick={!desktopImport}
                   disabled={uploading || scanning}
                   accept="video/*,.mp4,.mov,.mkv,.avi,.webm,.m4v,.flv,.wmv,.mpeg,.mpg,.ts"
                   beforeUpload={(file) => {
@@ -1419,12 +1554,9 @@ export function Shell() {
                     >
                       {pip ? <div className="video-pip-placeholder">画面已收到右侧</div> : null}
                       <div className={pip ? "video-pip" : "video-pip-anchor"}>
-                        {pip ? (
-                          <button type="button" className="video-pip-close" onClick={() => setPipDismissed(true)}>
-                            收起
-                          </button>
-                        ) : null}
                         <VideoPane
+                          pip={pip}
+                          onTogglePip={togglePip}
                           mediaUrl={mediaUrl}
                           mimeType={mediaMime}
                           loading={job.preview_status === "pending"}
@@ -2055,16 +2187,28 @@ export function Shell() {
               setHistoryOpen(false);
             }}
           >
-            <Space style={{ width: "100%", justifyContent: "space-between" }}>
-              <div>
-                <div>{item.filename}</div>
+            <div className="history-card-row">
+              <div className="history-card-main">
+                <div className="history-name">{item.filename}</div>
                 <Text type="secondary">
                   {new Date(item.created_at).toLocaleString()} · {item.hit_count} 条命中
                   {spent ? ` · 总耗时 ${spent}` : ""}
                 </Text>
               </div>
-              <Space>
+              <div className="history-card-actions">
                 {statusTag(item.status)}
+                <Tooltip title="打开导入时的位置">
+                  <Button
+                    size="small"
+                    icon={<FolderOpenOutlined />}
+                    aria-label="打开导入时的位置"
+                    loading={revealingId === item.id}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void revealHistory(item.id);
+                    }}
+                  />
+                </Tooltip>
                 <Popconfirm
                   title="删除这条记录和本地视频副本？"
                   onConfirm={async (event) => {
@@ -2077,8 +2221,8 @@ export function Shell() {
                 >
                   <Button size="small" icon={<DeleteOutlined />} onClick={(event) => event.stopPropagation()} />
                 </Popconfirm>
-              </Space>
-            </Space>
+              </div>
+            </div>
           </Card>
           );
         })}
