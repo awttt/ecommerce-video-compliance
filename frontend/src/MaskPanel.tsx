@@ -227,7 +227,8 @@ export function MaskPanel(props: {
                   }
                 />
               </span>
-              {mask.method === "model_only" ? <Tag>位置未校准</Tag> : null}
+              {mask.method === "model_only" || mask.calibrated === false ? <Tag>位置未校准</Tag> : null}
+              {mask.method === "ocr" ? <Tag color="blue">文字锚点</Tag> : null}
               {mask.manual ? <Tag>手动</Tag> : null}
               {mask.manual ? (
                 <Button

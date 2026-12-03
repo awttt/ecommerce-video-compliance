@@ -208,12 +208,29 @@ export function deleteJob(id: string): Promise<void> {
   return request<void>(`/api/jobs/${id}`, { method: "DELETE" });
 }
 
-export function planEdit(id: string, paddingSec: number): Promise<Job> {
-  return request<Job>(`/api/jobs/${id}/edit/plan`, {
+interface EditPlanProgress {
+  status: "running" | "done" | "failed";
+  message: string;
+}
+
+export async function planEdit(
+  id: string,
+  paddingSec: number,
+  onProgress: (text: string) => void,
+): Promise<Job> {
+  const url = `/api/jobs/${id}/edit/plan/background`;
+  let progress = await request<EditPlanProgress>(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ padding_sec: paddingSec }),
   });
+  while (progress.status === "running") {
+    onProgress(progress.message);
+    await new Promise((resolve) => window.setTimeout(resolve, 500));
+    progress = await request<EditPlanProgress>(url, { cache: "no-store" });
+  }
+  if (progress.status === "failed") throw new Error(progress.message);
+  return getJob(id);
 }
 
 export function saveCuts(id: string, cuts: CutSpan[]): Promise<Job> {
@@ -250,8 +267,12 @@ export function stickerUrl(id: string): string {
   return `/api/stickers/${id}`;
 }
 
-export function renderEdit(id: string): Promise<Job> {
-  return request<Job>(`/api/jobs/${id}/cut/render`, { method: "POST" });
+export function renderEdit(id: string, allowUncovered = false): Promise<Job> {
+  return request<Job>(`/api/jobs/${id}/cut/render`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ allow_uncovered: allowUncovered }),
+  });
 }
 
 export function saveRenderedVideo(id: string): Promise<{ ok: boolean; cancelled: boolean; filename: string; message: string }> {

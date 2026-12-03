@@ -29,6 +29,18 @@ def local_today() -> date:
     return date.today()
 
 
+# 只用于补坐标：已经有原文和时刻，只问这段文字在这一帧里的外接矩形。
+LOCATE_PROMPT = """请只给出下面这段文字在这一帧画面中的外接矩形：
+「{text}」
+只输出 JSON 对象，不要 Markdown，不要解释。格式：
+{{"框":[左,上,右,下]}}
+四个整数按整张图的宽和高换算成 0 到 1000，只框住这段文字的笔画，不要框住整张贴纸、整个商品或同一行的其他文字。"""
+
+
+def locate_prompt(text: str) -> str:
+    return LOCATE_PROMPT.format(text=text)
+
+
 def today_line() -> str:
     """模型训练截止日期会把已经过去的日期说成未来。请求时写入本机今天。"""
     current = local_today().isoformat()

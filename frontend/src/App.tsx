@@ -313,6 +313,7 @@ export function Shell() {
   const [selectedCut, setSelectedCut] = useState<CutSpan | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [editAction, setEditAction] = useState<"plan" | "render" | "reset" | null>(null);
+  const [editMessage, setEditMessage] = useState("");
   const [fileAction, setFileAction] = useState<"json" | "xlsx" | "batch-xlsx" | "dir" | "video" | null>(null);
   const [cancellingJob, setCancellingJob] = useState(false);
   const [queuePaused, setQueuePaused] = useState(false);
@@ -320,6 +321,8 @@ export function Shell() {
   const [clearingHistory, setClearingHistory] = useState(false);
   const [clearingQueue, setClearingQueue] = useState(false);
   const editBusy = editAction !== null;
+  // 覆盖率由后端算好随任务一起返回；没有方案时不显示。
+  const coverage = job?.has_edit_plan ? job.coverage : undefined;
   const seekRef = useRef<PlayerControls["seek"]>(() => undefined);
   const defaultsApplied = useRef(false);
   const seenJob = useRef<string | null>(null);
@@ -444,6 +447,7 @@ export function Shell() {
       jpeg_q: settings.jpeg_q,
       detail: settings.detail,
       thinking: settings.thinking,
+      ocr_full_scan: settings.ocr_full_scan,
       motion_enabled: settings.motion_enabled,
       timeout_sec: settings.timeout_sec,
       asr_enabled: settings.asr_enabled,
@@ -1101,9 +1105,26 @@ export function Shell() {
           setMasks(saved.masks);
           setSavedMasks(saved.masks);
           setUnlocated(saved.unlocated);
+          if (saved.coverage) {
+            setJob((current) => current?.id === id ? { ...current, coverage: saved.coverage } : current);
+          }
         })
         .catch((error: Error) => message.error(error.message));
     }, 600);
+  }
+
+  function createManualMask(moment: number, duration: number) {
+    const mask = newManualMask(moment, duration, maskStyle, maskStyle === "sticker" ? maskSticker : null);
+    const finding = job?.findings.find((item) => (
+      item.id && item.来源 === "画面" && findingKey(item) === activeKey
+      && item.start_sec <= moment && moment <= item.end_sec
+    ));
+    if (finding?.id) {
+      mask.finding_ids = [finding.id];
+      mask.text = finding.原文;
+      mask.category = finding.类别;
+    }
+    return mask;
   }
 
   function handleTime(sec: number, isPlaying: boolean) {
@@ -1151,7 +1172,7 @@ export function Shell() {
     }
     setEditAction("plan");
     try {
-      const next = await planEdit(job.id, padding);
+      const next = await planEdit(job.id, padding, setEditMessage);
       const payload = await getMasks(next.id);
       const items = await listStickers();
       setJob(next);
@@ -1165,8 +1186,16 @@ export function Shell() {
     } catch (error) {
       message.error(error instanceof Error ? error.message : "生成剪辑方案失败");
     } finally {
+      setEditMessage("");
       setEditAction((prev) => (prev === "plan" ? null : prev));
     }
+  }
+
+  function applyRendered(next: Job) {
+    setJob(next);
+    setCuts(next.cuts);
+    setSource("output");
+    message.success("剪辑视频已生成");
   }
 
   async function generateEdit() {
@@ -1182,12 +1211,36 @@ export function Shell() {
       setSavedMasks(masksRef.current);
       const saved = await saveCuts(job.id, cutsRef.current);
       if (saveToken.current !== token) return;
-      const next = await renderEdit(saved.id);
-      if (saveToken.current !== token) return;
-      setJob(next);
-      setCuts(next.cuts);
-      setSource("output");
-      message.success("剪辑视频已生成");
+      try {
+        const next = await renderEdit(saved.id);
+        if (saveToken.current !== token) return;
+        applyRendered(next);
+      } catch (error) {
+        const text = error instanceof Error ? error.message : "";
+        if (!text.includes("没有遮盖")) {
+          message.error(text || "生成成片失败");
+          return;
+        }
+        Modal.confirm({
+          title: "还有违规点没有遮盖",
+          content: text,
+          okText: "仍然导出",
+          cancelText: "去补遮盖",
+          onOk: async () => {
+            const forceToken = saveToken.current;
+            setEditAction("render");
+            try {
+              const next = await renderEdit(saved.id, true);
+              if (saveToken.current !== forceToken) return;
+              applyRendered(next);
+            } catch (forceError) {
+              message.error(forceError instanceof Error ? forceError.message : "生成成片失败");
+            } finally {
+              setEditAction((prev) => (prev === "render" ? null : prev));
+            }
+          },
+        });
+      }
     } catch (error) {
       message.error(error instanceof Error ? error.message : "生成成片失败");
     } finally {
@@ -1483,7 +1536,7 @@ export function Shell() {
                   />
                   <Progress percent={Math.round(job.progress)} style={{ margin: "12px 0" }} />
                   <div className="job-meta">
-                    {job.message}
+                    {editBusy && editMessage ? editMessage : job.message}
                     {job.frames_estimated
                       ? ` · 抽帧 ${job.frames_extracted}/${job.frames_estimated} · 已识别 ${job.frames_recognized}`
                       : ""}
@@ -1580,12 +1633,7 @@ export function Shell() {
                                   rememberMasks(masksRef.current.map((item) => (item.id === next.id ? next : item)));
                                 }}
                                 onCreate={(rect) => {
-                                  const base = newManualMask(
-                                    currentTimeRef.current,
-                                    job.duration_sec || 0,
-                                    maskStyle,
-                                    maskStyle === "sticker" ? maskSticker : null,
-                                  );
+                                  const base = createManualMask(currentTimeRef.current, job.duration_sec || 0);
                                   base.pieces = [{ ...base.pieces[0], ...rect }];
                                   rememberMasks([...masksRef.current, base]);
                                   setSelectedMask(base.id);
@@ -1638,6 +1686,7 @@ export function Shell() {
                         cuts={cuts}
                         masks={masks}
                         unlocated={unlocated}
+                        coverage={coverage}
                         duration={job.duration_sec}
                         margin={padding}
                         onMargin={setPadding}
@@ -1664,12 +1713,7 @@ export function Shell() {
                           },
                           onChange: rememberMasks,
                           onAddManual: () => {
-                            const created = newManualMask(
-                              currentTime,
-                              job.duration_sec || 0,
-                              maskStyle,
-                              maskStyle === "sticker" ? maskSticker : null,
-                            );
+                            const created = createManualMask(currentTime, job.duration_sec || 0);
                             rememberMasks([...masksRef.current, created]);
                             setSelectedMask(created.id);
                           },
@@ -1824,7 +1868,7 @@ export function Shell() {
                                   const maskToken = ++maskSaveToken.current;
                                   window.clearTimeout(maskSaveTimer.current);
                                   try {
-                                    const next = await planEdit(job.id, padding);
+                                    const next = await planEdit(job.id, padding, setEditMessage);
                                     if (saveToken.current !== token) return;
                                     const payload = await getMasks(next.id);
                                     if (saveToken.current !== token || maskSaveToken.current !== maskToken) return;
@@ -1838,6 +1882,7 @@ export function Shell() {
                                   } catch (error) {
                                     message.error(error instanceof Error ? error.message : "重新生成删除段失败");
                                   } finally {
+                                    setEditMessage("");
                                     setEditAction((prev) => (prev === "reset" ? null : prev));
                                   }
                                 },
@@ -1925,6 +1970,7 @@ export function Shell() {
                 ref={findingsRef}
                 jobId={job.id}
                 findings={job.findings}
+                coverage={coverage}
                 running={running}
                 activeKey={activeKey}
                 onOpen={seekTo}
@@ -1993,6 +2039,14 @@ export function Shell() {
             name="thinking"
             valuePropName="checked"
             extra="三个模型都保持思考开启。关掉时用低强度推理，打开时用高强度。"
+          >
+            <Switch checkedChildren="开" unCheckedChildren="关" />
+          </Form.Item>
+          <Form.Item
+            label="整片文字索引（高级）"
+            name="ocr_full_scan"
+            valuePropName="checked"
+            extra="关闭时只在画面命中附近取少量 OCR 锚点。开启后会额外扫描整片视频。"
           >
             <Switch checkedChildren="开" unCheckedChildren="关" />
           </Form.Item>

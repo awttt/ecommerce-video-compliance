@@ -9,6 +9,7 @@ from pathlib import Path
 
 import aiosqlite
 
+from app.core.aggregate import ensure_finding_ids
 from app.core.asr_engine import configured_engine
 from app.core.relay import configured_model
 from app.core.rule_catalog import apply_builtin_rules, enable_exaggeration
@@ -26,10 +27,10 @@ def _optional_float(row, name: str) -> float | None:
     return float(value)
 
 
-def _boxes(row) -> list | None:
-    if "boxes_json" not in row.keys():
+def _boxes(row, column: str = "boxes_json") -> list | None:
+    if column not in row.keys():
         return None
-    raw = row["boxes_json"]
+    raw = row[column]
     if not raw:
         return None
     try:
@@ -177,6 +178,8 @@ class Database:
         await self._add_column("jobs", "speech_judge", "TEXT NOT NULL DEFAULT ''")
         await self._add_column("jobs", "retry_part", "TEXT NOT NULL DEFAULT ''")
         await self._add_column("findings", "boxes_json", "TEXT")
+        await self._add_column("findings", "box_source", "TEXT NOT NULL DEFAULT ''")
+        await self._add_column("findings", "model_boxes_json", "TEXT")
         await self._add_column("jobs", "origin_path", "TEXT NOT NULL DEFAULT ''")
 
     async def _add_column(self, table: str, name: str, declaration: str) -> None:
@@ -274,6 +277,7 @@ class Database:
             await self.conn.commit()
 
     async def replace_findings(self, job_id: str, findings: list[Finding]) -> None:
+        ensure_finding_ids(findings)
         rows = [
             (
                 job_id,
@@ -292,6 +296,8 @@ class Database:
                 item.next_start,
                 item.origin,
                 json.dumps(item.boxes, ensure_ascii=False) if item.boxes else None,
+                item.box_source,
+                json.dumps(item.model_boxes, ensure_ascii=False) if item.model_boxes is not None else None,
             )
             for item in findings
         ]
@@ -303,8 +309,8 @@ class Database:
                     INSERT INTO findings (
                         job_id, time_range, start_sec, end_sec, category, source, text,
                         position, confidence, reason, note, sentence_start, sentence_end, next_start,
-                        origin, boxes_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        origin, boxes_json, box_source, model_boxes_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
@@ -333,26 +339,30 @@ class Database:
                 (job_id,),
             )
             rows = await cursor.fetchall()
-        return [
-            Finding(
-                time_range=row["time_range"],
-                category=row["category"],
-                source=row["source"] if "source" in row.keys() else "画面",
-                text=row["text"],
-                position=row["position"],
-                confidence=row["confidence"],
-                reason=row["reason"],
-                note=row["note"] or "",
-                start_sec=row["start_sec"],
-                end_sec=row["end_sec"],
-                sentence_start=_optional_float(row, "sentence_start"),
-                sentence_end=_optional_float(row, "sentence_end"),
-                next_start=_optional_float(row, "next_start"),
-                origin=row["origin"] if "origin" in row.keys() else "model",
-                boxes=_boxes(row),
-            )
-            for row in rows
-        ]
+        return ensure_finding_ids(
+            [
+                Finding(
+                    time_range=row["time_range"],
+                    category=row["category"],
+                    source=row["source"] if "source" in row.keys() else "画面",
+                    text=row["text"],
+                    position=row["position"],
+                    confidence=row["confidence"],
+                    reason=row["reason"],
+                    note=row["note"] or "",
+                    start_sec=row["start_sec"],
+                    end_sec=row["end_sec"],
+                    sentence_start=_optional_float(row, "sentence_start"),
+                    sentence_end=_optional_float(row, "sentence_end"),
+                    next_start=_optional_float(row, "next_start"),
+                    origin=row["origin"] if "origin" in row.keys() else "model",
+                    boxes=_boxes(row),
+                    box_source=row["box_source"],
+                    model_boxes=_boxes(row, "model_boxes_json"),
+                )
+                for row in rows
+            ]
+        )
 
     async def delete_job(self, job_id: str) -> None:
         async with self._lock:

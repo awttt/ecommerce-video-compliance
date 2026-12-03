@@ -313,7 +313,9 @@ def test_upload_mock_pipeline_export_and_cleanup(tmp_path: Path, monkeypatch):
         assert saved.json()["edit_rendered"] is False
         assert not output.exists()
 
-        rendered = client.post(f"/api/jobs/{body['id']}/cut/render")
+        rendered = client.post(
+            f"/api/jobs/{body['id']}/cut/render", json={"allow_uncovered": True}
+        )
         assert rendered.status_code == 200, rendered.text
         assert rendered.json()["edit_rendered"] is True
         assert [(item["start_sec"], item["end_sec"]) for item in rendered.json()["cuts"]] == [(0.4, 1.0)]

@@ -16,9 +16,9 @@ from typing import Protocol
 
 import httpx
 
-from app.core.bbox import jpeg_size
+from app.core.bbox import jpeg_size, normalize_box
 from app.core.parsing import extract_json, parse_frame_result, parse_speech_result
-from app.core.prompts import speech_system_prompt, speech_user_prompt, user_prompt, visual_system_prompt
+from app.core.prompts import locate_prompt, speech_system_prompt, speech_user_prompt, user_prompt, visual_system_prompt
 from app.core.rules import apply_rules
 from app.core.timeutil import format_range
 from app.core.transcript import SpeechSentence
@@ -66,6 +66,8 @@ def speech_request_timeout(timeout_sec: float) -> httpx.Timeout:
 
 class Recognizer(Protocol):
     async def recognize(self, frame: Frame) -> list[RawHit]: ...
+
+    async def locate(self, frame: Frame, text: str) -> tuple[float, float, float, float] | None: ...
 
     async def judge_speech(self, sentences: list[SpeechSentence]) -> list[RawHit]: ...
 
@@ -185,6 +187,41 @@ class DeepSeekRecognizer:
             raise
         await self.route.finish(model, None)
         return hits
+
+    async def locate(self, frame: Frame, text: str) -> tuple[float, float, float, float] | None:
+        """只问一段已知原文在这一帧里的外接矩形，用来给没有坐标的命中补框。"""
+        client = self._client
+        if client is None:
+            raise RuntimeError("识别已取消")
+        model = self.config.model
+        encoded = await asyncio.to_thread(_encode_image, frame.path)
+        image_size = await asyncio.to_thread(jpeg_size, frame.path)
+        body = self._locate_body(encoded, text, model)
+        budget = HttpBudget(max_http_per_logical_dispatch())
+        content = await self._complete_message(client, body, budget=budget)
+        payload = extract_json(content)
+        raw = payload.get("框") if isinstance(payload, dict) else None
+        return normalize_box(raw, model=model, image_size=image_size)
+
+    def _locate_body(self, encoded: str, text: str, model: str) -> dict:
+        body: dict = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": locate_prompt(text)},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                        },
+                    ],
+                }
+            ],
+            "response_format": {"type": "json_object"},
+        }
+        body.update(model_controls(self.config.thinking, model))
+        return body
 
     async def judge_speech(self, sentences: list[SpeechSentence]) -> list[RawHit]:
         client = self._client
@@ -416,6 +453,10 @@ class MockRecognizer:
         ]
         return apply_rules(hits, self.rules)
 
+    async def locate(self, frame: Frame, text: str) -> tuple[float, float, float, float] | None:
+        """模拟识别没有视觉模型，补坐标直接放弃。"""
+        return None
+
     async def judge_speech(self, sentences: list[SpeechSentence]) -> list[RawHit]:
         hits: list[RawHit] = []
         ordered = list(sentences)
@@ -512,6 +553,11 @@ class FaultRecognizer:
         if self.config.fault_bad_json:
             extract_json("{")
         return await self.inner.judge_speech(sentences)
+
+    async def locate(self, frame: Frame, text: str) -> tuple[float, float, float, float] | None:
+        if self.config.fault_bad_json:
+            extract_json("{")
+        return await self.inner.locate(frame, text)
 
 
 def build_recognizer(config: RunConfig, route: ModelRoute | None = None) -> Recognizer:

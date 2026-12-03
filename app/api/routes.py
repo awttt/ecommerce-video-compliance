@@ -41,6 +41,7 @@ from app.schemas import (
     AccountOptions,
     AccountTotpRequest,
     CutRequest,
+    EditPlanProgress,
     RechargeInfo,
     RechargeOrder,
     RechargeOrderRequest,
@@ -49,6 +50,7 @@ from app.schemas import (
     JobPublic,
     MasksPublic,
     MasksUpdate,
+    RenderRequest,
     StickerPublic,
     MAX_CONCURRENCY,
     SettingPublic,
@@ -760,19 +762,54 @@ async def plan_edit(job_id: str, body: CutRequest) -> JobPublic:
     return await _edit_public(job_id, lambda: get_manager().plan_edit(job_id, body.padding_sec))
 
 
+@router.post(
+    "/jobs/{job_id}/edit/plan/background",
+    response_model=EditPlanProgress,
+    status_code=202,
+    dependencies=[Depends(require_login)],
+)
+async def start_edit_plan(job_id: str, body: CutRequest) -> EditPlanProgress:
+    _check_id(job_id)
+    try:
+        return await get_manager().start_edit_plan(job_id, body.padding_sec)
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail="任务不存在") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get(
+    "/jobs/{job_id}/edit/plan/background",
+    response_model=EditPlanProgress,
+    dependencies=[Depends(require_login)],
+)
+async def edit_plan_progress(job_id: str) -> EditPlanProgress:
+    _check_id(job_id)
+    try:
+        return await get_manager().edit_plan_progress(job_id)
+    except JobNotFound as exc:
+        raise HTTPException(status_code=404, detail="任务不存在") from exc
+
+
 @router.put("/jobs/{job_id}/cuts", response_model=JobPublic, response_model_by_alias=True, dependencies=[Depends(require_login)])
 async def update_cuts(job_id: str, body: CutsUpdate) -> JobPublic:
     return await _edit_public(job_id, lambda: get_manager().save_cuts(job_id, body.cuts))
 
 
 @router.post("/jobs/{job_id}/cut/render", response_model=JobPublic, response_model_by_alias=True, dependencies=[Depends(require_login)])
-async def render_edit(job_id: str) -> JobPublic:
-    return await _edit_public(job_id, lambda: get_manager().render_edit(job_id))
+async def render_edit(job_id: str, body: RenderRequest | None = None) -> JobPublic:
+    allow = bool(body.allow_uncovered) if body is not None else False
+    return await _edit_public(
+        job_id, lambda: get_manager().render_edit(job_id, allow_uncovered=allow)
+    )
 
 
 @router.post("/jobs/{job_id}/cut", response_model=JobPublic, response_model_by_alias=True, dependencies=[Depends(require_login)])
 async def cut_job(job_id: str, body: CutRequest) -> JobPublic:
-    return await _edit_public(job_id, lambda: get_manager().cut(job_id, body.padding_sec))
+    return await _edit_public(
+        job_id,
+        lambda: get_manager().cut(job_id, body.padding_sec, allow_uncovered=body.allow_uncovered),
+    )
 
 
 _STICKER_LIMIT = 2 * 1024 * 1024

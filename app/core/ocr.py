@@ -14,13 +14,13 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.core.cpu_limits import default_thread_count
 from app.paths import bundle_root
 
 log = logging.getLogger(__name__)
 
 # 模型随安装包分发，运行时绝不联网下载。
 DEFAULT_MODEL_SUBDIR = ("app", "assets", "ocr")
+OCR_INTRA_OP_THREADS = 4
 # 新版本优先，其次老的 rapidocr_onnxruntime。
 _BACKENDS = ("rapidocr", "rapidocr_onnxruntime")
 
@@ -181,9 +181,8 @@ def _build_engine() -> OcrEngine | None:
 def _construct(factory, models: tuple[Path, Path, Path | None]):
     """不同版本构造参数不同，按新到旧逐个试。"""
     det, rec, cls = models
-    threads = default_thread_count()
     params = {
-        "EngineConfig.onnxruntime.intra_op_num_threads": threads,
+        "EngineConfig.onnxruntime.intra_op_num_threads": OCR_INTRA_OP_THREADS,
         "Det.model_path": str(det),
         "Rec.model_path": str(rec),
     }
@@ -227,7 +226,9 @@ def _iter_items(result) -> list[tuple[object | None, str, float]]:
         return []
     boxes = getattr(data, "boxes", None)
     texts = getattr(data, "txts", None)
-    scores = getattr(data, "scores", None) or ()
+    scores = getattr(data, "scores", None)
+    if scores is None:
+        scores = ()
     if texts is not None:
         count = len(texts)
         return [
@@ -235,6 +236,15 @@ def _iter_items(result) -> list[tuple[object | None, str, float]]:
              str(texts[index] or ""),
              float(scores[index]) if index < len(scores) else 1.0)
             for index in range(count)
+        ]
+    if boxes is not None:
+        return [
+            (
+                box,
+                "",
+                float(scores[index]) if index < len(scores) else 1.0,
+            )
+            for index, box in enumerate(boxes)
         ]
     if isinstance(data, dict):
         return []
@@ -305,28 +315,25 @@ class _RapidEngine(OcrEngine):
 
     def __init__(self, engine: object):
         self._engine = engine
+        self._call_lock = threading.Lock()
 
     def detect(self, bgr) -> list[OcrLine]:
-        text_det = getattr(self._engine, "text_det", None)
-        if callable(text_det):
-            return _lines_from(text_det(bgr), with_text=False)
-        result = self._engine(bgr, use_det=True, use_cls=False, use_rec=False)
+        with self._call_lock:
+            result = self._engine(bgr, use_det=True, use_cls=False, use_rec=False)
         return _lines_from(result, with_text=False)
 
     def recognize(self, bgr, lines: list[OcrLine]) -> list[OcrLine]:
         height, width = bgr.shape[:2]
         out: list[OcrLine] = []
-        text_rec = getattr(self._engine, "text_rec", None)
         for line in lines:
             crop = _crop(bgr, line.quad, width, height)
             if crop is None:
                 out.append(OcrLine(quad=line.quad, text="", score=0.0))
                 continue
             try:
-                if callable(text_rec):
-                    text, score = _first_text(text_rec(crop))
-                else:
-                    text, score = _first_text(self._engine(crop, use_det=False, use_cls=False, use_rec=True))
+                with self._call_lock:
+                    result = self._engine(crop, use_det=False, use_cls=False, use_rec=True)
+                text, score = _first_text(result)
             except Exception as exc:  # 单行失败不影响整条轨
                 log.debug("单行识别失败：%s", exc)
                 text, score = "", 0.0

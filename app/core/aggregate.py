@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 
@@ -26,6 +27,31 @@ _COLON_DECIMAL = re.compile(r"\d[:：]\d")
 
 def norm_text(text: str) -> str:
     return re.sub(r"\s+", "", text).casefold()
+
+
+def ensure_finding_ids(findings: list[Finding]) -> list[Finding]:
+    """给还没有 id 的命中补一个稳定 id，同一任务内不重复。
+
+    id 由类别、来源、规范化原文和起止秒决定，重复读库时算出来的一样。
+    已经有 id 的不改写；基础 id 撞车时依次加 #2、#3。
+    """
+    used = {item.id for item in findings if item.id}
+    for item in findings:
+        if item.id:
+            continue
+        basis = (
+            f"{item.category}|{item.source}|{norm_text(item.text)}|"
+            f"{round(float(item.start_sec), 3)}|{round(float(item.end_sec), 3)}"
+        )
+        base = hashlib.sha1(basis.encode("utf-8")).hexdigest()[:16]
+        candidate = base
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}#{suffix}"
+            suffix += 1
+        item.id = candidate
+        used.add(candidate)
+    return findings
 
 
 def _unify_decimal(text: str) -> str:
@@ -153,6 +179,9 @@ def refold_findings(findings: list[Finding], sample_fps: float | None = None) ->
     以前按 2 秒串起来的段，这里不会拆开；只是不再把新的段串得那么宽。
     """
     if len(findings) < 2:
+        return list(findings)
+    if any(item.box_source == "ocr" for item in findings):
+        # 已校准的坐标用于遮挡，不能再作为模型命中聚合的依据。
         return list(findings)
     hits = [
         RawHit(

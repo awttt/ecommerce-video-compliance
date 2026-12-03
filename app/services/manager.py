@@ -6,18 +6,22 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import signal
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.core.aggregate import aggregate, refold_findings
-from app.core.deepseek import build_recognizer
+from app.core.aggregate import aggregate, ensure_finding_ids, refold_findings
+from app.core.bbox import iou
+from app.core.coverage import build_coverage
+from app.core.deepseek import MockRecognizer, build_recognizer
 from app.core.model_route import ModelRoute, initial_route_fields, public_stats
 from app.core.relay import (
     CHAT_BASE,
@@ -35,19 +39,29 @@ from app.core.relay import (
     usable_api_key,
 )
 from app.logging_setup import redact
-from app.core.editor import cuttable_findings, keeps_for, normalize_cuts, plan_speech_cuts, render_clean_video
+from app.core.editor import (
+    EditorError,
+    cuttable_findings,
+    keeps_for,
+    normalize_cuts,
+    plan_speech_cuts,
+    render_clean_video,
+)
 from app.core import ocr
-from app.core.mask_track import build_track, build_track_from_index, merge_mask_list
+from app.core.ocr_anchor import Anchor, AnchorBudget, anchors_for_finding, clear_cache as clear_anchor_cache
+from app.core.mask_track import build_fixed_text_track, build_track, build_track_from_index, locate_from_index, merge_mask_list
 from app.core.text_index import (
     TextTrack,
     build_index,
     cache_path as text_index_path,
     index_key,
     load_index,
+    normalize_text,
     save_index,
 )
 from app.core.ffmpeg import (
     FFmpegError,
+    extract_one_frame,
     extract_strip,
     probe_frame_times,
     probe_video,
@@ -89,6 +103,7 @@ from app.schemas import (
     RechargeMethod,
     RechargeOrder,
     DetectionRules,
+    EditPlanProgress,
     Finding,
     JobPublic,
     RawHit,
@@ -104,6 +119,9 @@ TERMINAL = {"done", "failed", "cancelled"}
 # 整片文字索引的扫描帧率，和 text_index.build_index 的默认值保持一致
 SCAN_FPS = 8.0
 INDEX_MESSAGE_INTERVAL = 0.5
+# 补坐标：每条命中只试一次，每个任务最多 20 次，超时按 120 秒算。
+BOX_RETRY_LIMIT = 20
+BOX_RETRY_TIMEOUT = 120.0
 _MAX_QUEUE = 20
 _RELAY_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 _strip_locks: dict[str, asyncio.Lock] = {}
@@ -134,6 +152,115 @@ def mask_key(key: str) -> str:
     if not key:
         return ""
     return f"***{key[-4:]}"
+
+
+def _group_anchors(anchors: list[Anchor], *, has_model_boxes: bool) -> list[list[Anchor]]:
+    """按画面位置串联无模型框时同文的多个 OCR 目标。"""
+    ordered = sorted(anchors, key=lambda item: (item.t, item.box[0], item.box[1]))
+    if has_model_boxes:
+        return [ordered] if ordered else []
+    groups: list[list[Anchor]] = []
+    by_time: dict[float, list[Anchor]] = {}
+    for anchor in ordered:
+        by_time.setdefault(anchor.t, []).append(anchor)
+    for moment in sorted(by_time):
+        current = by_time[moment]
+        if not groups:
+            groups.extend([[anchor] for anchor in current])
+            continue
+        pairs = []
+        for group_index, group in enumerate(groups):
+            previous = group[-1]
+            for anchor_index, anchor in enumerate(current):
+                if previous.t < moment:
+                    distance = math.hypot(
+                        previous.box[0] + previous.box[2] / 2 - anchor.box[0] - anchor.box[2] / 2,
+                        previous.box[1] + previous.box[3] / 2 - anchor.box[1] - anchor.box[3] / 2,
+                    )
+                    pairs.append((distance, group_index, anchor_index))
+        assigned_groups: set[int] = set()
+        assigned_anchors: set[int] = set()
+        for distance, group_index, anchor_index in sorted(pairs):
+            if distance > 0.35:
+                break
+            if group_index in assigned_groups or anchor_index in assigned_anchors:
+                continue
+            groups[group_index].append(current[anchor_index])
+            assigned_groups.add(group_index)
+            assigned_anchors.add(anchor_index)
+        groups.extend([[anchor] for index, anchor in enumerate(current) if index not in assigned_anchors])
+    return groups
+
+
+def _merge_anchor_boxes(finding: Finding, anchors: list[Anchor]) -> list[dict]:
+    """锚点替换邻近的粗模型框，其余时刻继续使用模型框。"""
+    anchor_times_sec = [item.t for item in anchors]
+    boxes = []
+    for box in finding.boxes or []:
+        try:
+            moment = float(box["t"])
+        except (KeyError, TypeError, ValueError):
+            boxes.append(dict(box))
+            continue
+        if any(abs(moment - anchor_time) <= 0.5 for anchor_time in anchor_times_sec):
+            continue
+        try:
+            candidate = {name: float(box[name]) for name in ("x", "y", "w", "h")}
+        except (KeyError, TypeError, ValueError):
+            boxes.append(dict(box))
+            continue
+        nearest = min(anchors, key=lambda anchor: abs(moment - anchor.t))
+        if iou(candidate, dict(zip(("x", "y", "w", "h"), nearest.box))) >= 0.2:
+            boxes.append(dict(box))
+    boxes.extend(
+        {
+            "t": item.t,
+            "x": item.box[0],
+            "y": item.box[1],
+            "w": item.box[2],
+            "h": item.box[3],
+        }
+        for item in anchors
+    )
+    return sorted(boxes, key=lambda item: float(item.get("t", 0)))
+
+
+def _fixed_text_groups(
+    pictures: list[Finding], anchor_groups: dict[int, list[list[Anchor]]]
+) -> Iterator[tuple[bool, list[tuple[Finding, Anchor]]]]:
+    """同一行 OCR 文字在相近位置反复出现时，尝试验证模型未采样的区间。"""
+    groups: dict[tuple[str, bool], list[list[tuple[Finding, Anchor]]]] = {}
+    for finding in pictures:
+        corner = any(name in finding.position for name in ("右上角", "左上角", "右下角", "左下角"))
+        scan_whole_video = corner and finding.category == "品牌"
+        if not scan_whole_video and finding.category not in {"价格", "规格"}:
+            continue
+        for anchors in anchor_groups.get(id(finding), []):
+            for anchor in anchors:
+                text = normalize_text(anchor.text)
+                x, y, w, h = anchor.box
+                if len(text) < 3 or anchor.score < 0.60 or h > 0.12:
+                    continue
+                if scan_whole_video:
+                    if (x > 0.25 and x + w < 0.75) or (y > 0.12 and y + h < 0.88) or w > 0.45:
+                        continue
+                elif y > 0.30:
+                    continue
+                candidates = groups.setdefault((text, scan_whole_video), [])
+                box = dict(zip(("x", "y", "w", "h"), anchor.box))
+                for candidate in candidates:
+                    first_box = dict(zip(("x", "y", "w", "h"), candidate[0][1].box))
+                    if iou(box, first_box) >= 0.65:
+                        candidate.append((finding, anchor))
+                        break
+                else:
+                    candidates.append([(finding, anchor)])
+    for (_text, scan_whole_video), candidates in groups.items():
+        for candidate in candidates:
+            times = {anchor.t for _finding, anchor in candidate}
+            distinct_findings = {finding.id for finding, _anchor in candidate}
+            if len(times) >= 2 and (scan_whole_video or len(distinct_findings) >= 2):
+                yield scan_whole_video, candidate
 
 
 def _number(value: object) -> float | None:
@@ -229,6 +356,7 @@ def _load_edit_plan(raw) -> dict | None:
         "rendered": bool(data.get("rendered")),
         "masks": _valid_masks(data.get("masks")),
         "unlocated": _valid_unlocated(data.get("unlocated")),
+        "coverage": _valid_coverage(data.get("coverage")),
     }
 
 
@@ -321,6 +449,12 @@ def _valid_unlocated(raw) -> list[dict]:
     return [item for item in raw if isinstance(item, dict)]
 
 
+def _valid_coverage(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
 def _plan_masks(plan: dict | None) -> list[dict]:
     if not plan:
         return []
@@ -335,6 +469,13 @@ def _plan_unlocated(plan: dict | None) -> list[dict]:
     return list(items) if isinstance(items, list) else []
 
 
+def _plan_coverage(plan: dict | None) -> list[dict]:
+    if not plan:
+        return []
+    items = plan.get("coverage")
+    return list(items) if isinstance(items, list) else []
+
+
 def _plan_payload(
     padding_sec: float,
     cuts: list[dict],
@@ -342,6 +483,7 @@ def _plan_payload(
     rendered: bool,
     masks: list[dict],
     unlocated: list[dict],
+    coverage: list[dict] | None = None,
 ) -> dict:
     return {
         "padding_sec": padding_sec,
@@ -349,6 +491,7 @@ def _plan_payload(
         "rendered": rendered,
         "masks": masks,
         "unlocated": unlocated,
+        "coverage": list(coverage or []),
     }
 
 
@@ -437,6 +580,9 @@ class JobState:
     speech_hits: list[RawHit] = field(default_factory=list)
     speech_ratio: float = 0.0
     progress_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    edit_plan_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    edit_plan_task: asyncio.Task[None] | None = None
+    edit_plan_error: str = ""
     listeners: list[asyncio.Queue] = field(default_factory=list)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     holder: dict | None = None
@@ -496,6 +642,19 @@ class JobState:
             "origin_path": self.origin_path,
         }
 
+    def coverage_now(self) -> list[dict]:
+        """剪辑方案里的覆盖率。旧方案没算过就按当前命中和遮挡现算，接口始终返回。"""
+        plan = self.edit_plan or {}
+        stored = _plan_coverage(plan)
+        if not plan or (stored and all("misplaced" in item for item in stored)):
+            return stored
+        findings = ensure_finding_ids(
+            [item for item in cuttable_findings(self.findings) if item.source == "画面"]
+        )
+        cuts = [(item["start_sec"], item["end_sec"]) for item in _plan_cuts(plan)]
+        duration = float(self.duration_sec or 0.0)
+        return [asdict(item) for item in build_coverage(findings, _plan_masks(plan), cuts, duration)]
+
     def to_public(self, include_findings: bool = True) -> JobPublic:
         output_ready = bool(self.output_path and Path(self.output_path).is_file())
         preview_status = self.preview_status
@@ -540,6 +699,7 @@ class JobState:
             edit_rendered=_plan_rendered(self.edit_plan),
             has_edit_plan=self.edit_plan is not None,
             mask_count=sum(1 for item in _plan_masks(self.edit_plan) if item.get("enabled", True)),
+            coverage=self.coverage_now(),
             created_at=self.created_at,
             updated_at=self.updated_at,
             finished_at=self.finished_at,
@@ -732,6 +892,72 @@ def _apply_refold(state: JobState) -> None:
         state.hit_count = len(folded)
 
 
+async def _locate_missing_boxes(
+    source: Path,
+    probe,
+    findings: list[Finding],
+    recognizer,
+    *,
+    max_width: int,
+    jpeg_q: int,
+    job_id: str,
+    limit: int = BOX_RETRY_LIMIT,
+) -> int:
+    """给还没有坐标的画面命中补一个模型框，每条只试一次，返回补上的条数。
+
+    单条失败只记警告，不影响任务。取消直接向上抛。
+    """
+    found = 0
+    attempts = 0
+    for finding in findings:
+        if attempts >= limit:
+            break
+        if finding.boxes:
+            continue
+        attempts += 1
+        moment = float(finding.start_sec)
+        dest = frames_dir(job_id) / "retry" / f"box_{attempts:02d}.jpg"
+        try:
+            frame = await asyncio.wait_for(
+                extract_one_frame(
+                    source,
+                    dest,
+                    index=1,
+                    fps=1.0,
+                    duration=float(getattr(probe, "duration", 0) or 0),
+                    max_edge=max_width,
+                    jpeg_q=jpeg_q,
+                    cancel=asyncio.Event(),
+                    at_sec=moment,
+                ),
+                timeout=BOX_RETRY_TIMEOUT,
+            )
+            box = await asyncio.wait_for(
+                recognizer.locate(frame, finding.text),
+                timeout=BOX_RETRY_TIMEOUT,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("补坐标失败：%s", exc)
+            continue
+        if box is None:
+            continue
+        x, y, width, height = box
+        finding.boxes = [
+            {
+                "t": round(moment, 3),
+                "x": round(float(x), 4),
+                "y": round(float(y), 4),
+                "w": round(float(width), 4),
+                "h": round(float(height), 4),
+            }
+        ]
+        finding.box_source = "retry"
+        found += 1
+    return found
+
+
 class JobManager:
     def __init__(self) -> None:
         self.db = Database(data_dir() / "app.db")
@@ -790,6 +1016,10 @@ class JobManager:
         if previews:
             await asyncio.gather(*previews, return_exceptions=True)
         tasks = list(self._tasks.values())
+        tasks.extend(
+            state.edit_plan_task for state in self._jobs.values()
+            if state.edit_plan_task is not None and not state.edit_plan_task.done()
+        )
         for task in tasks:
             task.cancel()
         if tasks:
@@ -828,6 +1058,7 @@ class JobManager:
             jpeg_q=int(self._settings["jpeg_q"]),
             detail=str(self._settings["detail"]),
             thinking=bool(self._settings["thinking"]),
+            ocr_full_scan=bool(self._settings.get("ocr_full_scan", False)),
             motion_enabled=bool(self._settings.get("motion_enabled", False)),
             timeout_sec=float(self._settings["timeout_sec"]),
             mock_mode=self._visible_mock(),
@@ -877,6 +1108,7 @@ class JobManager:
             "jpeg_q",
             "detail",
             "thinking",
+            "ocr_full_scan",
             "motion_enabled",
             "timeout_sec",
             "mcp_enabled",
@@ -1945,7 +2177,8 @@ class JobManager:
     async def get(self, job_id: str) -> JobState:
         cached = self._jobs.get(job_id)
         if cached is not None:
-            _apply_refold(cached)
+            if not cached.edit_plan_lock.locked():
+                _apply_refold(cached)
             await self.ensure_preview(cached)
             return cached
         row = await self.db.get_job(job_id)
@@ -1970,7 +2203,7 @@ class JobManager:
                 state = _state_from_row(row, [])
                 if findings:
                     state.hit_count = len(findings)
-            else:
+            elif not state.edit_plan_lock.locked():
                 _apply_refold(state)
             result.append(state.to_public(include_findings=False))
         return result
@@ -2035,6 +2268,9 @@ class JobManager:
                 except Exception:
                     task.cancel()
         await self._stop_preview(state)
+        if state.edit_plan_task is not None and not state.edit_plan_task.done():
+            state.edit_plan_task.cancel()
+            await asyncio.gather(state.edit_plan_task, return_exceptions=True)
         await self.db.delete_job(job_id)
         self._jobs.pop(job_id, None)
         self._tasks.pop(job_id, None)
@@ -2048,6 +2284,7 @@ class JobManager:
             text_index_path(job_id).unlink(missing_ok=True)
         except OSError as exc:
             log.warning("删除文字索引缓存失败：%s", exc)
+        clear_anchor_cache(job_id)
 
     async def export(self, job_id: str, fmt: str) -> Path:
         state = await self.get(job_id)
@@ -2121,7 +2358,57 @@ class JobManager:
 
     async def plan_edit(self, job_id: str, padding_sec: float) -> JobState:
         state, source = await self._editable(job_id)
-        usable = cuttable_findings(state.findings)
+        async with state.edit_plan_lock:
+            return await self._build_edit_plan(state, source, padding_sec)
+
+    async def start_edit_plan(self, job_id: str, padding_sec: float) -> EditPlanProgress:
+        state, source = await self._editable(job_id)
+        task = state.edit_plan_task
+        if task is None or task.done():
+            previous_message = state.message
+            state.message = "正在准备剪辑方案"
+            state.edit_plan_error = ""
+            state.edit_plan_task = asyncio.create_task(
+                self._run_edit_plan(state, source, padding_sec, previous_message),
+                name=f"edit-plan-{job_id}",
+            )
+        return EditPlanProgress(status="running", message=state.message)
+
+    async def edit_plan_progress(self, job_id: str) -> EditPlanProgress:
+        state = self._jobs.get(job_id) or await self.get(job_id)
+        task = state.edit_plan_task
+        if task is None or task.cancelled():
+            return EditPlanProgress(status="failed", message="剪辑方案生成已中断，请重新尝试")
+        if not task.done():
+            return EditPlanProgress(status="running", message=state.message)
+        if state.edit_plan_error:
+            return EditPlanProgress(status="failed", message=state.edit_plan_error)
+        return EditPlanProgress(status="done", message=state.message)
+
+    async def _run_edit_plan(
+        self, state: JobState, source: Path, padding_sec: float, previous_message: str
+    ) -> None:
+        started = time.monotonic()
+        log.info("开始生成剪辑方案：%s", state.id)
+        try:
+            async with state.edit_plan_lock:
+                await self._build_edit_plan(state, source, padding_sec)
+        except (EditorError, RuntimeError) as exc:
+            state.edit_plan_error = str(exc)[:300] or "生成剪辑方案失败"
+            log.warning("生成剪辑方案失败（%s）：%s", state.id, exc)
+        except Exception:
+            state.edit_plan_error = "生成剪辑方案失败，详情见应用日志"
+            log.exception("生成剪辑方案失败：%s", state.id)
+        else:
+            log.info("剪辑方案已生成：%s，耗时 %.1f 秒", state.id, time.monotonic() - started)
+        finally:
+            if state.edit_plan_error:
+                state.message = previous_message
+            self._publish(state)
+
+    async def _build_edit_plan(self, state: JobState, source: Path, padding_sec: float) -> JobState:
+        job_id = state.id
+        usable = ensure_finding_ids(cuttable_findings(state.findings))
         if not usable:
             raise RuntimeError("没有命中区间，无需剪辑")
         probe = await probe_video(source)
@@ -2149,15 +2436,221 @@ class JobManager:
         unlocated: list[dict] = []
         pictures = [item for item in usable if item.source == "画面"]
         index_tracks: list[TextTrack] | None = None
+        ocr_engine = None
         if pictures and ocr.available():
+            try:
+                ocr_engine = await asyncio.to_thread(ocr.get_engine)
+            except Exception as exc:
+                log.warning("OCR 引擎不可用，退回模板跟踪：%s", exc)
+        if pictures and ocr_engine is not None and bool(self._settings.get("ocr_full_scan", False)):
             try:
                 index_tracks = await self._text_index(job_id, source, probe, state)
             except Exception as exc:
-                log.warning("文字索引不可用，退回模板跟踪：%s", exc)
+                log.warning("文字索引不可用，退回 OCR 锚点：%s", exc)
                 index_tracks = None
+        anchor_groups: dict[int, list[list[Anchor]]] = {}
+        model_findings = {
+            id(item): item.model_copy(update={"boxes": item.model_boxes, "box_source": "model"})
+            for item in pictures
+            if item.model_boxes is not None
+        }
+        anchor_budget = AnchorBudget()
+        last_anchor_message = 0.0
+        anchored_findings = 0
+        if ocr_engine is not None:
+            for number, finding in enumerate(pictures, start=1):
+                model_finding = model_findings.get(id(finding), finding)
+                now = time.monotonic()
+                if number == 1 or now - last_anchor_message >= INDEX_MESSAGE_INTERVAL:
+                    state.message = f"正在定位文字 {number}/{len(pictures)}"
+                    self._publish(state)
+                    last_anchor_message = now
+                try:
+                    anchors = await anchors_for_finding(
+                        source,
+                        probe,
+                        model_finding,
+                        frame_times,
+                        engine=ocr_engine,
+                        job_id=job_id,
+                        budget=anchor_budget,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("画面命中 OCR 锚点失败，退回模板跟踪：%s", exc)
+                    anchors = []
+                if not anchors:
+                    continue
+                anchor_groups[id(finding)] = _group_anchors(anchors, has_model_boxes=bool(model_finding.boxes))
+                finding.model_boxes = list(model_finding.boxes or [])
+                finding.boxes = _merge_anchor_boxes(model_finding, anchors)
+                finding.box_source = "ocr"
+                anchored_findings += 1
+            if anchor_budget.remaining < 6:
+                log.info("任务 %s 接近 OCR 锚点上限，剩余 %s 帧", job_id, anchor_budget.remaining)
+        if anchored_findings:
+            try:
+                await self.db.replace_findings(job_id, state.findings)
+            except Exception as exc:
+                log.warning("OCR 锚点坐标写库失败：%s", exc)
+        # 先处理没有坐标的命中：文字索引能按原文和时间定位就直接用，
+        # 定位不到再向画面模型补问一次框。
+        pre_tracks: dict[int, object] = {}
+        retry_candidates: list[Finding] = []
+        located_now = False
         for finding in pictures:
+            if finding.boxes:
+                if not finding.box_source:
+                    finding.box_source = "model"
+                continue
             track = None
             if index_tracks:
+                track = build_track_from_index(
+                    index_tracks,
+                    model_findings.get(id(finding), finding),
+                    probe=probe,
+                    frame_times=frame_times,
+                    sample_fps=state.fps,
+                    margin_sec=margin,
+                )
+            if track is not None:
+                pre_tracks[id(finding)] = track
+                finding.box_source = "ocr"
+                # 审核结果也要有坐标：取轨上首、中、尾三帧的代表框写回命中
+                boxes = locate_from_index(index_tracks, finding)
+                if boxes:
+                    finding.boxes = boxes
+                    located_now = True
+            else:
+                retry_candidates.append(finding)
+        if located_now:
+            try:
+                await self.db.replace_findings(job_id, state.findings)
+            except Exception as exc:
+                log.warning("补坐标写库失败：%s", exc)
+        if retry_candidates:
+            config = self._config_for(state)
+            recognizer = None
+            if not config.mock:
+                try:
+                    recognizer = build_recognizer(config)
+                except Exception as exc:
+                    log.warning("无法为补坐标创建识别器：%s", exc)
+                if isinstance(recognizer, MockRecognizer):
+                    recognizer = None
+            if recognizer is not None:
+                located = 0
+                try:
+                    async with recognizer:
+                        located = await _locate_missing_boxes(
+                            source,
+                            probe,
+                            retry_candidates,
+                            recognizer,
+                            max_width=int(state.options.get("max_width", config.max_width)),
+                            jpeg_q=int(state.options.get("jpeg_q", config.jpeg_q)),
+                            job_id=job_id,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("补坐标过程失败：%s", exc)
+                if located:
+                    try:
+                        await self.db.replace_findings(job_id, state.findings)
+                    except Exception as exc:
+                        log.warning("补坐标写库失败：%s", exc)
+        fixed_findings: set[str] = set()
+        for scan_whole_video, group in _fixed_text_groups(pictures, anchor_groups):
+            state.message = "正在核对持续出现的文字"
+            self._publish(state)
+            try:
+                fixed_track = await build_fixed_text_track(
+                    source,
+                    probe,
+                    frame_times,
+                    [anchor for _finding, anchor in group],
+                    scan_whole_video=scan_whole_video,
+                )
+            except Exception as exc:
+                log.warning("固定文字跟踪失败（%s）：%s", job_id, exc)
+                continue
+            if fixed_track is None:
+                continue
+            findings_by_id = {finding.id: finding for finding, _anchor in group}
+            finding_list = list(findings_by_id.values())
+            anchor = max((anchor for _finding, anchor in group), key=lambda item: item.score)
+            mask = {
+                "enabled": True,
+                "manual": False,
+                "style": "mosaic",
+                "sticker": None,
+                "text": anchor.text[:80],
+                "category": finding_list[0].category,
+                "method": fixed_track.method,
+                "calibrated": fixed_track.calibrated,
+                "finding_ids": list(findings_by_id),
+                "pieces": [asdict(piece) for piece in fixed_track.pieces],
+            }
+            coverage = build_coverage(finding_list, [mask], cuts, duration)
+            masks.append(mask)
+            fixed_findings.update(item.finding_id for item in coverage if item.status == "covered")
+
+        last_track_message = -math.inf
+        for number, finding in enumerate(pictures, start=1):
+            if finding.id in fixed_findings and len(anchor_groups[id(finding)]) == 1:
+                continue
+            now = time.monotonic()
+            if now - last_track_message >= INDEX_MESSAGE_INTERVAL:
+                state.message = f"正在生成遮挡 {number}/{len(pictures)}"
+                self._publish(state)
+                last_track_message = now
+            grouped = anchor_groups.get(id(finding))
+            if grouped:
+                for group in grouped:
+                    anchored_finding = finding.model_copy(
+                        update={
+                            "boxes": [
+                                {
+                                    "t": anchor.t,
+                                    "x": anchor.box[0],
+                                    "y": anchor.box[1],
+                                    "w": anchor.box[2],
+                                    "h": anchor.box[3],
+                                }
+                                for anchor in group
+                            ]
+                        }
+                    )
+                    track = await build_track(
+                        source,
+                        anchored_finding,
+                        probe=probe,
+                        frame_times=frame_times,
+                        sample_fps=state.fps,
+                        margin_sec=margin,
+                    )
+                    if track is None:
+                        continue
+                    track.method = "ocr"
+                    masks.append(
+                        {
+                            "enabled": True,
+                            "manual": False,
+                            "style": "mosaic",
+                            "sticker": None,
+                            "text": finding.text,
+                            "category": finding.category,
+                            "method": track.method,
+                            "calibrated": track.calibrated,
+                            "finding_ids": [finding.id],
+                            "pieces": [asdict(piece) for piece in track.pieces],
+                        }
+                    )
+                continue
+            track = pre_tracks.get(id(finding))
+            if track is None and index_tracks:
                 track = build_track_from_index(
                     index_tracks,
                     finding,
@@ -2169,7 +2662,7 @@ class JobManager:
             if track is None:
                 track = await build_track(
                     source,
-                    finding,
+                    model_findings.get(id(finding), finding),
                     probe=probe,
                     frame_times=frame_times,
                     sample_fps=state.fps,
@@ -2182,6 +2675,7 @@ class JobManager:
                         "category": finding.category,
                         "start_sec": finding.start_sec,
                         "end_sec": finding.end_sec,
+                        "reason": "没有坐标",
                     }
                 )
                 continue
@@ -2194,18 +2688,22 @@ class JobManager:
                     "text": finding.text,
                     "category": finding.category,
                     "method": track.method,
+                    "calibrated": track.calibrated,
+                    "finding_ids": [finding.id],
                     "pieces": [asdict(piece) for piece in track.pieces],
                 }
             )
         masks = merge_mask_list(masks)
         for number, mask in enumerate(masks, start=1):
             mask["id"] = f"m{number}"
+        coverage = build_coverage(pictures, masks, cuts, duration)
         state.edit_plan = _plan_payload(
             padding_sec,
             cuts,
             rendered=False,
             masks=masks,
             unlocated=unlocated,
+            coverage=[asdict(item) for item in coverage],
         )
         if planned and not keeps_for(duration, [(item.start_sec, item.end_sec) for item in planned]):
             state.message = "删除段盖住了整段视频。选中一段后，用起点、终点或 0.1 秒按钮把边缘往里收，留下要保留的画面。"
@@ -2215,6 +2713,9 @@ class JobManager:
                 state.message += f"，另有 {len(rule_speech)} 条词表命中仅标记、不剪"
             if unlocated:
                 state.message += f"，{len(unlocated)} 处画面命中没有位置，需要手动框选"
+            uncovered = sum(1 for item in coverage if item.status == "uncovered")
+            if uncovered:
+                state.message += f"，{uncovered} 处未遮盖"
         elif rule_speech:
             state.message = (
                 f"没有需要剪的口播命中：{len(rule_speech)} 条词表命中仅标记。"
@@ -2258,7 +2759,7 @@ class JobManager:
         self._publish(state)
         return state
 
-    async def render_edit(self, job_id: str) -> JobState:
+    async def render_edit(self, job_id: str, allow_uncovered: bool = False) -> JobState:
         state, source = await self._editable(job_id)
         plan = state.edit_plan
         if not plan or "cuts" not in plan:
@@ -2274,6 +2775,24 @@ class JobManager:
         ]
         if not cuts and not enabled_masks:
             raise RuntimeError("没有要删除的区间，也没有要遮挡的位置")
+        picture_findings = ensure_finding_ids(
+            [item for item in cuttable_findings(state.findings) if item.source == "画面"]
+        )
+        coverage = build_coverage(picture_findings, _plan_masks(plan), cuts, duration)
+        uncovered = [item for item in coverage if item.status == "uncovered"]
+        if uncovered:
+            if not allow_uncovered:
+                shown: list[str] = []
+                for item in uncovered:
+                    if item.text and item.text not in shown:
+                        shown.append(item.text)
+                    if len(shown) >= 5:
+                        break
+                detail = "、".join(shown) or "未命名命中"
+                raise EditorError(
+                    f"还有 {len(uncovered)} 处违规点没有遮盖：{detail}；请先补坐标或手动框选"
+                )
+            log.warning("仍有 %s 处命中没有遮盖，按用户要求继续渲染", len(uncovered))
         sticker_paths: dict[str, Path] = {}
         for mask in enabled_masks:
             sticker = str(mask.get("sticker") or "")
@@ -2300,6 +2819,7 @@ class JobManager:
             rendered=True,
             masks=_plan_masks(plan),
             unlocated=_plan_unlocated(plan),
+            coverage=[asdict(item) for item in coverage],
         )
         state.output_path = str(output)
         state.message = f"已生成剪辑视频，保留 {len(keeps)} 段，遮挡 {len(enabled_masks)} 处"
@@ -2315,6 +2835,7 @@ class JobManager:
         return MasksPublic(
             masks=[MaskIn.model_validate(item) for item in _plan_masks(state.edit_plan)],
             unlocated=_plan_unlocated(state.edit_plan),
+            coverage=state.coverage_now(),
         )
 
     async def save_masks(self, job_id: str, masks: list[MaskIn]) -> MasksPublic:
@@ -2349,6 +2870,7 @@ class JobManager:
         return MasksPublic(
             masks=[MaskIn.model_validate(item) for item in stored],
             unlocated=_plan_unlocated(state.edit_plan),
+            coverage=state.coverage_now(),
         )
 
     def add_sticker(self, data: bytes) -> str:
@@ -2379,9 +2901,9 @@ class JobManager:
             raise FileNotFoundError
         return path
 
-    async def cut(self, job_id: str, padding_sec: float) -> JobState:
+    async def cut(self, job_id: str, padding_sec: float, allow_uncovered: bool = False) -> JobState:
         await self.plan_edit(job_id, padding_sec)
-        return await self.render_edit(job_id)
+        return await self.render_edit(job_id, allow_uncovered=allow_uncovered)
 
     async def ensure_strip(self, job_id: str, source: Path) -> None:
         """时间轴缩略图。已经有图就跳过；抽失败时留空，界面退回纯色条。"""

@@ -48,17 +48,21 @@ def _chain(masks) -> tuple[list[str], str]:
 
 def _assert_block_covers(pieces: list[dict], display_w: int, display_h: int) -> None:
     ordered = sorted(pieces, key=lambda item: item["start_sec"])
-    layout = layout_mask({"pieces": ordered}, display_w, display_h, 0.0, 0.0)
-    assert layout is not None
-    assert layout.width % 2 == 0 and layout.height % 2 == 0
-    for piece, left, top in zip(ordered, layout.xs, layout.ys):
+    blocks = {}
+    for layout in layout_mask({"pieces": ordered}, display_w, display_h, 0.0, 0.0):
+        assert layout.width % 2 == 0 and layout.height % 2 == 0
+        for (start, _), left, top in zip(layout.gates, layout.xs, layout.ys):
+            blocks[start] = left, top, layout.width, layout.height
+    assert len(blocks) == len(ordered)
+    for piece in ordered:
+        left, top, width, height = blocks[piece["start_sec"]]
         x0 = math.floor(piece["x"] * display_w)
         y0 = math.floor(piece["y"] * display_h)
         x1 = min(display_w, math.ceil((piece["x"] + piece["w"]) * display_w))
         y1 = min(display_h, math.ceil((piece["y"] + piece["h"]) * display_h))
         assert left % 2 == 0 and top % 2 == 0
-        assert left <= x0 and x1 <= left + layout.width
-        assert top <= y0 and y1 <= top + layout.height
+        assert left <= x0 and x1 <= left + width
+        assert top <= y0 and y1 <= top + height
 
 
 def test_layout_block_covers_every_piece():
@@ -94,21 +98,48 @@ def test_layout_block_covers_every_piece():
 
 
 def test_layout_numbers_are_even():
-    layout = layout_mask(
+    [layout] = layout_mask(
         {"pieces": [_piece(1.0, 2.0)]},
         641,
         361,
         0.0,
         0.0,
     )
-    assert layout is not None
     assert layout.width % 2 == 0 and layout.height % 2 == 0
     assert all(value % 2 == 0 for value in [*layout.xs, *layout.ys])
 
 
+def test_layout_splits_segments_into_size_clusters():
+    pieces = [
+        {"start_sec": 0, "end_sec": 1, "x": 0.1, "y": 0.1, "w": 30 / SIZE[0], "h": 16 / SIZE[1]},
+        {"start_sec": 1, "end_sec": 2, "x": 0.5, "y": 0.5, "w": 100 / SIZE[0], "h": 50 / SIZE[1]},
+    ]
+    layouts = layout_mask({"pieces": pieces}, SIZE[0], SIZE[1], 0.0, 0.0)
+    assert len(layouts) == 2
+    assert layouts[0].width < layouts[1].width
+    assert len(layout_mask({"pieces": [pieces[0]]}, SIZE[0], SIZE[1], 0.0, 0.0)) == 1
+
+
+def test_clustered_sticker_mask_splits_sticker_input_per_cluster():
+    pieces = [
+        {"start_sec": 0, "end_sec": 1, "x": 0.1, "y": 0.1, "w": 30 / SIZE[0], "h": 16 / SIZE[1]},
+        {"start_sec": 1, "end_sec": 2, "x": 0.5, "y": 0.5, "w": 100 / SIZE[0], "h": 50 / SIZE[1]},
+    ]
+    filters, _output = build_mask_chain(
+        [{"id": "m1", "enabled": True, "style": "sticker", "pieces": pieces}],
+        display_w=SIZE[0],
+        display_h=SIZE[1],
+        start_time=0.0,
+        half=0.0,
+        has_gblur=False,
+        sticker_inputs={"m1": 1},
+    )
+    assert any("[1:v]split=2" in part for part in filters)
+    assert sum("overlay=x=" in part for part in filters) == 2
+
+
 def test_gates_are_shifted_by_half_a_frame():
-    layout = layout_mask({"pieces": [_piece(2.0, 5.0)]}, SIZE[0], SIZE[1], 0.5, 1 / 60)
-    assert layout is not None
+    [layout] = layout_mask({"pieces": [_piece(2.0, 5.0)]}, SIZE[0], SIZE[1], 0.5, 1 / 60)
     assert layout.gates[0] == pytest.approx((2.5 - 1 / 60, 5.5 - 1 / 60))
 
 
@@ -198,8 +229,7 @@ def _truth_piece(truth) -> dict:
 
 
 def _block(piece: dict):
-    layout = layout_mask({"pieces": [piece]}, SIZE[0], SIZE[1], 0.0, 0.0)
-    assert layout is not None
+    [layout] = layout_mask({"pieces": [piece]}, SIZE[0], SIZE[1], 0.0, 0.0)
     return layout.xs[0], layout.ys[0], layout.width, layout.height
 
 
@@ -410,7 +440,7 @@ def test_merged_pieces_never_overlap():
     }
     second = {
         "pieces": [
-            dict(_box(0.3), start_sec=1.0, end_sec=3.0),
+            dict(_box(0.1), start_sec=1.0, end_sec=3.0),
             dict(_box(0.1), start_sec=2.0, end_sec=4.0),
         ]
     }
@@ -428,8 +458,7 @@ def test_layout_clamps_overlapping_gates():
             {"start_sec": 1.0, "end_sec": 3.0, "x": 0.5, "y": 0.5, "w": 0.2, "h": 0.1},
         ]
     }
-    layout = layout_mask(mask, 640, 360, 0.0, 0.0)
-    assert layout is not None
+    [layout] = layout_mask(mask, 640, 360, 0.0, 0.0)
     gates = sorted(layout.gates)
     for earlier, later in zip(gates, gates[1:]):
         assert later[0] >= earlier[1] - 1e-6

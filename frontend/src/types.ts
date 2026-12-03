@@ -12,6 +12,10 @@ export interface Finding {
   sentence_start?: number | null;
   sentence_end?: number | null;
   origin?: string;
+  /** 稳定 id：串起审核命中和遮挡，只在接口里出现。 */
+  id?: string;
+  /** 坐标来源：model / ocr / retry / manual。 */
+  box_source?: string;
 }
 
 export interface CutSpan {
@@ -43,6 +47,9 @@ export interface Mask {
   text: string;
   category: string;
   method: string;
+  calibrated?: boolean;
+  /** 这条遮挡盖住哪几条画面命中。旧遮挡没有这个字段。 */
+  finding_ids?: string[];
   pieces: MaskPiece[];
 }
 
@@ -53,9 +60,27 @@ export interface Unlocated {
   end_sec: number;
 }
 
+/** 一条画面命中在成片里的去向：被遮住、没遮住，还是整段被剪掉。 */
+export interface Coverage {
+  finding_id: string;
+  text: string;
+  category: string;
+  start_sec: number;
+  end_sec: number;
+  /** 成片里的时间；null 表示这条命中被删除段剪掉了。 */
+  output_start_sec: number | null;
+  output_end_sec: number | null;
+  mask_ids: string[];
+  boxes: { t: number; x: number; y: number; w: number; h: number }[];
+  status: "covered" | "uncovered" | "cut_away";
+  reason: string;
+  misplaced?: boolean;
+}
+
 export interface MasksPayload {
   masks: Mask[];
   unlocated: Unlocated[];
+  coverage?: Coverage[];
 }
 
 export interface Job {
@@ -94,6 +119,8 @@ export interface Job {
   hold_sec?: number;
   paused_at?: string | null;
   findings: Finding[];
+  /** 剪辑方案里每条画面命中的遮盖情况；没有方案时不存在。 */
+  coverage?: Coverage[];
 }
 
 export interface PhraseRule {
@@ -121,6 +148,7 @@ export interface Settings {
   jpeg_q: number;
   detail: string;
   thinking: boolean;
+  ocr_full_scan: boolean;
   motion_enabled: boolean;
   timeout_sec: number;
   mock_mode: boolean;

@@ -64,11 +64,8 @@ def _clamp_pieces(pieces: list[dict]) -> list[dict]:
     return ordered
 
 
-def layout_mask(mask: dict, display_w: int, display_h: int, start_time: float, half: float) -> MaskLayout | None:
-    """一条遮挡用一个固定大小的块，按分段移动位置。块取所有分段里最大的宽高再加 6 像素，居中盖住每段的框。"""
-    pieces = _clamp_pieces(sorted(mask.get("pieces") or [], key=lambda p: p["start_sec"]))
-    if not pieces or display_w < 4 or display_h < 4:
-        return None
+def _layout_cluster(pieces: list[dict], display_w: int, display_h: int, start_time: float, half: float) -> MaskLayout:
+    """块取该组分段里最大的宽高再加 6 像素，居中盖住每段的框。"""
     boxes = []
     for p in pieces:
         x0 = max(0, math.floor(p["x"] * display_w))
@@ -85,6 +82,46 @@ def layout_mask(mask: dict, display_w: int, display_h: int, start_time: float, h
         ys.append(_cover_origin(y0, y1, height, display_h))
         gates.append((p["start_sec"] + start_time - half, p["end_sec"] + start_time - half))
     return MaskLayout(width, height, xs, ys, gates)
+
+
+def layout_mask(
+    mask: dict, display_w: int, display_h: int, start_time: float, half: float
+) -> list[MaskLayout]:
+    """按相邻尺寸变化拆分遮挡块，每条遮挡最多生成三个尺寸簇。"""
+    pieces = _clamp_pieces(sorted(mask.get("pieces") or [], key=lambda item: item["start_sec"]))
+    if not pieces or display_w < 4 or display_h < 4:
+        return []
+    dimensions = [
+        (
+            piece,
+            max(1, math.ceil(float(piece["w"]) * display_w)),
+            max(1, math.ceil(float(piece["h"]) * display_h)),
+        )
+        for piece in pieces
+    ]
+    by_size = sorted(dimensions, key=lambda item: item[1] * item[2])
+    groups: list[list[dict]] = []
+    bounds = (1, 1, 1, 1)
+    for piece, width, height in by_size:
+        min_w, min_h, max_w, max_h = bounds
+        next_bounds = min(min_w, width), min(min_h, height), max(max_w, width), max(max_h, height)
+        different_size = next_bounds[2] > 1.5 * next_bounds[0] or next_bounds[3] > 1.5 * next_bounds[1]
+        if not groups or (different_size and len(groups) < 3):
+            groups.append([piece])
+            bounds = (width, height, width, height)
+        else:
+            groups[-1].append(piece)
+            bounds = next_bounds
+    return [
+        _layout_cluster(
+            sorted(group, key=lambda item: item["start_sec"]),
+            display_w,
+            display_h,
+            start_time,
+            half,
+        )
+        for group in groups
+    ]
 
 
 def _gate(start: float, end: float) -> str:
@@ -145,13 +182,22 @@ def build_mask_chain(
     for mask in masks:
         if not mask.get("enabled", True):
             continue
-        layout = layout_mask(mask, display_w, display_h, start_time, half)
-        if layout is not None:
-            laid.append((mask, layout))
+        laid.extend((mask, layout) for layout in layout_mask(mask, display_w, display_h, start_time, half))
     if not laid:
         return [], "0:v"
     parts = ["[0:v]split=" + str(len(laid) + 1) + "[mbase]" + "".join(f"[msrc{i}]" for i in range(len(laid)))]
     current = "mbase"
+    sticker_layouts: dict[str, list[tuple[int, int, MaskLayout]]] = {}
+    for index, (mask, layout) in enumerate(laid):
+        mask_id = str(mask.get("id") or "")
+        if mask_id in sticker_inputs:
+            sticker_layouts.setdefault(mask_id, []).append((index, sticker_inputs[mask_id], layout))
+    for entries in sticker_layouts.values():
+        sticker_index = entries[0][1]
+        parts.append(
+            f"[{sticker_index}:v]split={len(entries)}"
+            + "".join(f"[sticker_src{entry[0]}]" for entry in entries)
+        )
     for i, (mask, layout) in enumerate(laid):
         x_expr = position_expr(layout.xs, layout.gates)
         y_expr = position_expr(layout.ys, layout.gates)
@@ -159,9 +205,9 @@ def build_mask_chain(
         parts.append(f"[msrc{i}]crop={layout.width}:{layout.height}:x='{x_expr}':y='{y_expr}',{effect}[meff{i}]")
         top = f"meff{i}"
         if mask.get("id") in sticker_inputs:
-            k = sticker_inputs[mask["id"]]
+            k = f"sticker_src{i}"
             parts.append(
-                f"[{k}:v]scale={layout.width}:{layout.height}:force_original_aspect_ratio=increase,"
+                f"[{k}]scale={layout.width}:{layout.height}:force_original_aspect_ratio=increase,"
                 f"crop={layout.width}:{layout.height},format=rgba[mst{i}]"
             )
             parts.append(f"[meff{i}][mst{i}]overlay=0:0:shortest=1[mstk{i}]")

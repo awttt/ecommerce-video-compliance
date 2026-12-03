@@ -1,7 +1,8 @@
-import { Segmented, Table, Tooltip } from "antd";
+import { Segmented, Table, Tag, Tooltip } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 
+import { formatSec } from "./CutPlanPanel";
 import {
   applyPageChange,
   CATEGORY_FILTERS,
@@ -16,7 +17,7 @@ import {
   PAGE_SIZE_OPTIONS,
   selectCategory,
 } from "./findingsView";
-import type { Finding } from "./types";
+import type { Coverage, Finding } from "./types";
 
 const CATEGORY_PILL: Record<string, string> = {
   价格: "pill--price",
@@ -32,65 +33,14 @@ export interface FindingsTableHandle {
 interface FindingsTableProps {
   jobId: string;
   findings: readonly Finding[];
+  coverage?: readonly Coverage[];
   running: boolean;
   activeKey: string;
   onOpen: (finding: Finding) => void;
 }
 
-const columns: ColumnsType<Finding> = [
-  { title: "时间点", dataIndex: "时间点", width: 130 },
-  {
-    title: "类别",
-    dataIndex: "类别",
-    width: 80,
-    render: (value: string) => <span className={`pill ${CATEGORY_PILL[value] ?? "pill--neutral"}`}>{value}</span>,
-  },
-  {
-    title: "来源",
-    dataIndex: "来源",
-    width: 120,
-    render: (_value: string, record: Finding) => {
-      const source = record.来源;
-      const speech = source === "口播";
-      return (
-        <>
-          <span className={`pill ${speech ? "pill--speech" : "pill--neutral"}`}>{source || "画面"}</span>
-          {speech ? (
-            record.origin === "rule" ? (
-              <span className="plan-badge plan-badge--mark">仅标记</span>
-            ) : (
-              <span className="plan-badge plan-badge--cut">会删整句</span>
-            )
-          ) : (
-            <span className="plan-badge plan-badge--mask">会遮挡</span>
-          )}
-        </>
-      );
-    },
-  },
-  { title: "原文", dataIndex: "原文", width: 160 },
-  { title: "位置", dataIndex: "位置", width: 180 },
-  {
-    title: "置信度",
-    dataIndex: "置信度",
-    width: 90,
-    render: (value: string) => <span className={`pill ${value === "确定" ? "pill--confirmed" : "pill--pending"}`}>{value}</span>,
-  },
-  {
-    title: "判定理由",
-    dataIndex: "判定理由",
-    ellipsis: { showTitle: false },
-    render: (value: string) => (
-      <Tooltip title={value}>
-        <span>{value}</span>
-      </Tooltip>
-    ),
-  },
-  { title: "备注", dataIndex: "备注", width: 160, ellipsis: true },
-];
-
 export const FindingsTable = forwardRef<FindingsTableHandle, FindingsTableProps>(function FindingsTable(
-  { jobId, findings, running, activeKey, onOpen },
+  { jobId, findings, coverage, running, activeKey, onOpen },
   ref,
 ) {
   const [categoryFilter, setCategoryFilter] = useState(FILTER_ALL);
@@ -100,6 +50,101 @@ export const FindingsTable = forwardRef<FindingsTableHandle, FindingsTableProps>
   const [scrollRequest, setScrollRequest] = useState<{ key: string; nonce: number } | null>(null);
   const tableRef = useRef<HTMLDivElement>(null);
   const scrollNonce = useRef(0);
+
+  const coverageById = useMemo(() => {
+    const map = new Map<string, Coverage>();
+    for (const item of coverage ?? []) map.set(item.finding_id, item);
+    return map;
+  }, [coverage]);
+
+  const columns = useMemo<ColumnsType<Finding>>(() => {
+    const items: ColumnsType<Finding> = [
+      { title: "时间点", dataIndex: "时间点", width: 130 },
+      {
+        title: "类别",
+        dataIndex: "类别",
+        width: 80,
+        render: (value: string) => <span className={`pill ${CATEGORY_PILL[value] ?? "pill--neutral"}`}>{value}</span>,
+      },
+      {
+        title: "来源",
+        dataIndex: "来源",
+        width: 120,
+        render: (_value: string, record: Finding) => {
+          const source = record.来源;
+          const speech = source === "口播";
+          return (
+            <>
+              <span className={`pill ${speech ? "pill--speech" : "pill--neutral"}`}>{source || "画面"}</span>
+              {speech ? (
+                record.origin === "rule" ? (
+                  <span className="plan-badge plan-badge--mark">仅标记</span>
+                ) : (
+                  <span className="plan-badge plan-badge--cut">会删整句</span>
+                )
+              ) : (
+                <span className="plan-badge plan-badge--mask">会遮挡</span>
+              )}
+            </>
+          );
+        },
+      },
+      { title: "原文", dataIndex: "原文", width: 160 },
+      {
+        title: "遮盖",
+        key: "coverage",
+        width: 90,
+        render: (_value: unknown, record: Finding) => {
+          const item = record.id ? coverageById.get(record.id) : undefined;
+          if (!item) return <span>—</span>;
+          if (item.status === "covered") return <Tag color="success">已遮盖</Tag>;
+          if (item.status === "uncovered") {
+            return (
+              <Tooltip title={item.reason || "没有坐标"}>
+                <Tag color="error">未遮盖</Tag>
+              </Tooltip>
+            );
+          }
+          return <Tag>已剪掉</Tag>;
+        },
+      },
+    ];
+    if (coverageById.size > 0) {
+      items.push({
+        title: "成片时间",
+        key: "output_time",
+        width: 150,
+        render: (_value: unknown, record: Finding) => {
+          const item = record.id ? coverageById.get(record.id) : undefined;
+          if (!item) return <span>—</span>;
+          if (item.status === "cut_away") return <span>已剪掉</span>;
+          if (item.output_start_sec == null) return <span>—</span>;
+          return <span>{formatSec(item.output_start_sec)} – {formatSec(item.output_end_sec ?? item.output_start_sec)}</span>;
+        },
+      });
+    }
+    items.push(
+      { title: "位置", dataIndex: "位置", width: 180 },
+      {
+        title: "置信度",
+        dataIndex: "置信度",
+        width: 90,
+        render: (value: string) => <span className={`pill ${value === "确定" ? "pill--confirmed" : "pill--pending"}`}>{value}</span>,
+      },
+      {
+        title: "判定理由",
+        dataIndex: "判定理由",
+        ellipsis: { showTitle: false },
+        render: (value: string) => (
+          <Tooltip title={value}>
+            <span>{value}</span>
+          </Tooltip>
+        ),
+      },
+      { title: "备注", dataIndex: "备注", width: 160, ellipsis: true },
+    );
+    return items;
+  }, [coverageById]);
 
   const jobChanged = trackedJobId !== jobId;
   const activeFilter = jobChanged ? FILTER_ALL : categoryFilter;

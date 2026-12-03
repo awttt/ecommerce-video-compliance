@@ -12,6 +12,7 @@ from pathlib import Path
 
 from app.core.bbox import iou
 from app.core.ffmpeg import VideoProbe, ffmpeg_slot, resolve_bin, spawn_process, thread_args, vfr_args
+from app.core.ocr_anchor import Anchor
 from app.core.text_index import TextTrack, normalize_text, text_similarity
 from app.schemas import Finding
 
@@ -59,6 +60,7 @@ class MaskPiece:
 class MaskTrack:
     pieces: list[MaskPiece]
     method: str
+    calibrated: bool = True
 
 
 def _cv_available() -> bool:
@@ -132,7 +134,19 @@ def measure_strokes(
 
 def refine_box(gray, box: tuple[int, int, int, int]) -> tuple[tuple[int, int, int, int], bool]:
     """在模型框附近找文字笔画，返回收紧后的框和是否可信。不可信时原样返回模型框。"""
-    return measure_strokes(gray, box, REFINE_EXPAND, REFINE_MIN_EXPAND_PX)
+    return _measure_with_retry(gray, box, REFINE_EXPAND, REFINE_MIN_EXPAND_PX)
+
+
+def _measure_with_retry(
+    gray,
+    box: tuple[int, int, int, int],
+    expand_ratio: float,
+    min_expand_px: int,
+) -> tuple[tuple[int, int, int, int], bool]:
+    measured, trusted = measure_strokes(gray, box, expand_ratio, min_expand_px)
+    if trusted:
+        return measured, True
+    return measure_strokes(gray, box, 1.0, max(60, min_expand_px))
 
 
 def _method_rank(method: object) -> int:
@@ -189,26 +203,29 @@ def _widen_to_text(piece: MaskPiece, text: str) -> MaskPiece:
 
 def merge_mask_list(masks: list[dict]) -> list[dict]:
     """把「同一处文字」的遮挡合并成一条。
-    两条遮挡的时间重叠超过较短那条的 50%，且任一对分段框 IoU > 0.5，就并成一条：
+    两条遮挡需校准状态一致，且较短遮挡大部分时间与另一条位于同一处。
     分段取两者全部分段按时间排序后合并（重叠或相接 < 0.5 秒的分段取并集框），
     text 取更长的，method 取 tracked 优先，manual 只要有一条是 True 就是 True，
     enabled 只要有一条是 True 就是 True，id 取第一条的，style/sticker 取第一条的。
     反复迭代到不再有可合并的为止。输入分段保证不重叠（同一条内）。"""
-    def _time_overlap(a: dict, b: dict) -> float:
-        spans_a = sorted((piece["start_sec"], piece["end_sec"]) for piece in a.get("pieces", []))
-        spans_b = sorted((piece["start_sec"], piece["end_sec"]) for piece in b.get("pieces", []))
-        total = 0.0
+    def _overlap(a: dict, b: dict, min_iou: float) -> tuple[float, float]:
+        spans_a = sorted(a["pieces"], key=lambda piece: piece["start_sec"])
+        spans_b = sorted(b["pieces"], key=lambda piece: piece["start_sec"])
+        total = matching = 0.0
         i = j = 0
         while i < len(spans_a) and j < len(spans_b):
-            start = max(spans_a[i][0], spans_b[j][0])
-            end = min(spans_a[i][1], spans_b[j][1])
+            left, right = spans_a[i], spans_b[j]
+            start = max(left["start_sec"], right["start_sec"])
+            end = min(left["end_sec"], right["end_sec"])
             if end > start:
                 total += end - start
-            if spans_a[i][1] < spans_b[j][1]:
+                if iou(left, right) > min_iou:
+                    matching += end - start
+            if left["end_sec"] < right["end_sec"]:
                 i += 1
             else:
                 j += 1
-        return total
+        return total, matching
 
     def _duration(mask: dict) -> float:
         return sum(piece["end_sec"] - piece["start_sec"] for piece in mask.get("pieces", []))
@@ -216,17 +233,16 @@ def merge_mask_list(masks: list[dict]) -> list[dict]:
     def _mergeable(a: dict, b: dict) -> bool:
         if not a.get("pieces") or not b.get("pieces"):
             return False
-        # 类别不同的两处文字即使框挨着也不合并（价格和规格常常上下叠在一起）
-        if a.get("category") and b.get("category") and a["category"] != b["category"]:
+        if a.get("calibrated", True) != b.get("calibrated", True):
             return False
+        different_categories = a.get("category") != b.get("category")
+        if different_categories:
+            # 一行 OCR 文字可能同时命中价格和规格。只合并持续重合的已校准轨迹。
+            if a.get("method") != "ocr" or b.get("method") != "ocr" or not a.get("calibrated", True):
+                return False
         shorter = min(_duration(a), _duration(b))
-        if shorter <= 0 or _time_overlap(a, b) <= 0.5 * shorter:
-            return False
-        return any(
-            iou(item, piece) > 0.5
-            for item in a["pieces"]
-            for piece in b["pieces"]
-        )
+        overlap, matching = _overlap(a, b, min_iou=0.72 if different_categories else 0.5)
+        return shorter > 0 and matching > 0.5 * shorter and matching >= 0.9 * overlap
 
     def _absorb(a: dict, b: dict) -> dict:
         merged = _merge_pieces(
@@ -239,8 +255,14 @@ def merge_mask_list(masks: list[dict]) -> list[dict]:
         out["text"] = text_a if len(text_a) >= len(text_b) else text_b
         method_a, method_b = a.get("method", ""), b.get("method", "")
         out["method"] = _preferred_method(method_a, method_b)
+        out["calibrated"] = bool(a.get("calibrated", True) and b.get("calibrated", True))
         out["manual"] = bool(a.get("manual")) or bool(b.get("manual"))
         out["enabled"] = bool(a.get("enabled")) or bool(b.get("enabled"))
+        ids: list[str] = []
+        for item in list(a.get("finding_ids") or []) + list(b.get("finding_ids") or []):
+            if isinstance(item, str) and item and item not in ids:
+                ids.append(item)
+        out["finding_ids"] = ids
         return out
 
     items = [dict(mask) for mask in masks]
@@ -407,7 +429,7 @@ def model_only_track(
             )
         if piece.end_sec > piece.start_sec:
             pieces.append(piece)
-    return MaskTrack(pieces=_finish(pieces, interval, text), method="model_only")
+    return MaskTrack(pieces=_finish(pieces, interval), method="model_only")
 
 
 async def build_track(
@@ -468,6 +490,7 @@ async def build_track(
             interval,
             margin_sec,
             finding.text or "",
+            finding.box_source == "ocr",
         )
     except Exception as exc:
         log.warning("遮挡跟踪失败：%s", exc)
@@ -728,6 +751,37 @@ def _cap_pieces(pieces: list[MaskPiece], limit: int) -> list[MaskPiece]:
     return merged
 
 
+def locate_from_index(
+    tracks: list[TextTrack],
+    finding: Finding,
+    limit: int = 2000,
+) -> list[dict] | None:
+    """给没有坐标的画面命中补几条代表框，供审计结果展示；匹配方式和遮挡一致。"""
+    boxes = sorted(finding.boxes or [], key=lambda item: float(item.get("t") or 0))
+    matched = _match_tracks(tracks, finding, boxes)
+    if not matched:
+        return None
+    found: list[dict] = []
+    for track in matched:
+        frames = track.frames
+        if not frames:
+            continue
+        for position in sorted({0, len(frames) // 2, len(frames) - 1}):
+            frame = frames[position]
+            x, y, width, height = frame.box
+            found.append(
+                {
+                    "t": round(float(frame.t), 3),
+                    "x": round(float(x), 4),
+                    "y": round(float(y), 4),
+                    "w": round(float(width), 4),
+                    "h": round(float(height), 4),
+                }
+            )
+    found.sort(key=lambda item: item["t"])
+    return found[:limit] if found else None
+
+
 def build_track_from_index(
     tracks: list[TextTrack],
     finding: Finding,
@@ -775,7 +829,7 @@ def build_track_from_index(
         duration=duration,
     )
     # 文字轨的框已经是文字本身，跳过按文本长度估宽
-    pieces = _cap_pieces(_finish(pieces, interval, ""), MAX_PIECES)
+    pieces = _cap_pieces(_finish(pieces, interval), MAX_PIECES)
     if not pieces:
         return None
     return MaskTrack(pieces=pieces, method="ocr")
@@ -842,6 +896,109 @@ async def read_region_frames(
     return times[:kept], frames
 
 
+async def build_fixed_text_track(
+    video: Path,
+    probe: VideoProbe,
+    frame_times: list[float],
+    anchors: list[Anchor],
+    *,
+    scan_whole_video: bool,
+) -> MaskTrack | None:
+    """验证屏幕固定文字在模型采样区间之外的每一帧。"""
+    if not frame_times or not anchors or not _cv_available():
+        return None
+    width, height = probe.display_width, probe.display_height
+    by_time = {anchor.t: anchor for anchor in sorted(anchors, key=lambda item: item.score)}
+    ordered = sorted(by_time.values(), key=lambda item: item.t)
+    if len(ordered) < 2 or (not scan_whole_video and ordered[-1].t - ordered[0].t < 3):
+        return None
+    boxes = [dict(zip(("x", "y", "w", "h"), anchor.box)) for anchor in ordered]
+    bounds = _union_sample_boxes(boxes, width, height)
+    if bounds is None:
+        return None
+    left, top, right, bottom = _expand_px(*bounds, 0, width, height)
+    x, y, x1, y1 = _expand_px(left - 6, top - 6, right + 6, bottom + 6, 0, width, height)
+    x, x1 = _even_edge(x, x1, width)
+    y, y1 = _even_edge(y, y1, height)
+    region = (x, y, x1 - x, y1 - y)
+    if region[2] < 8 or region[3] < 8:
+        return None
+    # 使用时间上分散的 OCR 锚点适应文字周围背景的变化。
+    seed_indices = sorted({0, len(ordered) // 2, len(ordered) - 1})
+    templates = []
+    for index in seed_indices:
+        sx, sy, sr, sb = _sample_px(boxes[index], width, height)
+        start = max(0, ordered[index].t - 0.01)
+        end = min(probe.duration, ordered[index].t + 0.15)
+        if end <= start:
+            continue
+        sample = await read_region_frames(video, start, end, region, 1.0, probe.start_time)
+        if sample is None:
+            continue
+        times, frames = sample
+        sample_index = _nearest_frame(ordered[index].t, times)
+        template, _origin = _cut_template(
+            _text_edges(frames[sample_index]), (round(sx - x), round(sy - y), round(sr - sx), round(sb - sy))
+        )
+        if template is not None and template.std() >= 3:
+            templates.append(template)
+    if not templates:
+        return None
+    start = 0.0 if scan_whole_video else max(0, ordered[0].t - 2)
+    end = probe.duration if scan_whole_video else min(probe.duration, ordered[-1].t + 2)
+    # 分块解码，小区域逐帧比对，长片不累积整段像素。
+    matched: list[int] = []
+    chunk_seconds = min(24.0, 24_000_000 / (region[2] * region[3] * max(30.0, probe.fps)))
+    while start < end:
+        stop = min(start + chunk_seconds, end)
+        first_frame = bisect.bisect_left(frame_times, start)
+        if first_frame == len(frame_times) or frame_times[first_frame] >= stop:
+            start = stop
+            continue
+        sample = await read_region_frames(video, start, stop, region, 1.0, probe.start_time)
+        if sample is None:
+            return None
+        times, frames = sample
+        present = await asyncio.to_thread(_fixed_text_matches, frames, templates)
+        matched.extend(_nearest_frame(t, frame_times) for t, found in zip(times, present) if found)
+        start = stop
+
+    indices = sorted(set(matched))
+    runs: list[tuple[int, int]] = []
+    for index in indices:
+        if runs and index <= runs[-1][1] + 2 and frame_times[index] - frame_times[runs[-1][1]] <= 0.09:
+            runs[-1] = (runs[-1][0], index)
+        else:
+            runs.append((index, index))
+    pieces = []
+    for first, last in runs:
+        end_time = _end_time(last, frame_times, probe.duration)
+        if end_time - frame_times[first] >= 0.12:
+            pieces.append(_piece_from_px(frame_times[first], end_time, (left, top, right, bottom), width, height))
+    if not pieces or len(pieces) > MAX_PIECES:
+        return None
+    return MaskTrack(pieces=pieces, method="ocr")
+
+
+def _text_edges(gray):
+    import cv2
+
+    return cv2.Laplacian(cv2.GaussianBlur(gray, (3, 3), 0), cv2.CV_32F)
+
+
+def _fixed_text_matches(frames, templates) -> list[bool]:
+    import cv2
+
+    present = []
+    for frame in frames:
+        edges = _text_edges(frame)
+        present.append(any(
+            cv2.minMaxLoc(cv2.matchTemplate(edges, template, cv2.TM_CCOEFF_NORMED))[1] >= 0.62
+            for template in templates
+        ))
+    return present
+
+
 def _track_sync(
     times: list[float],
     frames,
@@ -853,6 +1010,7 @@ def _track_sync(
     interval: float,
     margin_sec: float,
     text: str = "",
+    ocr_seed: bool = False,
 ) -> MaskTrack:
     import numpy as np
 
@@ -884,7 +1042,10 @@ def _track_sync(
     for box in boxes:
         nearest = min(range(count), key=lambda index: abs(times[index] - float(box["t"])))
         sample_frames.append(nearest)
-        tight, ok = refine_box(frames[nearest], to_region(box))
+        if ocr_seed:
+            tight, ok = to_region(box), True
+        else:
+            tight, ok = refine_box(frames[nearest], to_region(box))
         refined.append(tight)
         trusted.append(ok)
 
@@ -918,11 +1079,14 @@ def _track_sync(
         owner = min(usable, key=lambda item: (abs(sample_frames[item] - index), item))
         template, _origin_x, _origin_y = templates[owner]
         height_t, width_t = template.shape[:2]
-        if index > 0 and scores[index - 1] >= TRACK_SCORE:
+        if ocr_seed and index == sample_frames[owner]:
+            found = (refined[owner][:2], 1.0)
+        elif index > 0 and scores[index - 1] >= TRACK_SCORE and (not ocr_seed or owners[index - 1] == owner):
             pred_x, pred_y = positions[index - 1]
+            found = _match(frames[index], template, pred_x, pred_y)
         else:
             pred_x, pred_y = refined[owner][0], refined[owner][1]
-        found = _match(frames[index], template, pred_x, pred_y)
+            found = _match(frames[index], template, pred_x, pred_y)
         positions[index] = found[0]
         sizes[index] = (width_t, height_t)
         scores[index] = found[1]
@@ -930,11 +1094,16 @@ def _track_sync(
         # 匹配峰值是模板位置，会跟着背景偏。分数够了再量笔画，用文字边界代替匹配框。
         if found[1] >= TRACK_SCORE:
             candidate = (found[0][0], found[0][1], width_t, height_t)
-            measured, ok = measure_strokes(frames[index], candidate, expand_ratio=0.25, min_expand_px=16)
-            if ok:
-                stroke_boxes[index] = measured
+            if ocr_seed:
+                stroke_boxes[index] = candidate
             else:
-                loose[index] = True
+                measured, ok = _measure_with_retry(
+                    frames[index], candidate, expand_ratio=0.25, min_expand_px=16
+                )
+                if ok:
+                    stroke_boxes[index] = measured
+                else:
+                    loose[index] = True
 
     first = min(sample_frames)
     last = max(sample_frames)
@@ -977,6 +1146,7 @@ def _track_sync(
 
     rows: list[tuple[int, tuple[int, int, int, int]] | None] = []
     previous_full = -1
+    calibrated = True
     for index in range(count):
         if not keep[index]:
             rows.append(None)
@@ -996,6 +1166,28 @@ def _track_sync(
                 height,
                 loose=loose[index],
             )
+        model_rect = None
+        if ocr_seed or (
+            times[first] - interval / 2 <= times[index] <= times[last] + interval / 2
+        ):
+            model_rect = _model_rect_at(boxes, times[index], width, height)
+        if model_rect is not None:
+            if model_rect is not None:
+                mx0, my0, mx1, my1 = model_rect
+                tx0, ty0, tx1, ty1 = rect
+                intersection = max(0, min(mx1, tx1) - max(mx0, tx0)) * max(
+                    0, min(my1, ty1) - max(my0, ty0)
+                )
+                model_area = max(0, mx1 - mx0) * max(0, my1 - my0)
+                track_area = max(0, tx1 - tx0) * max(0, ty1 - ty0)
+                union = model_area + track_area - intersection
+                overlap = intersection / union if union else 0.0
+                model_cx, model_cy = (mx0 + mx1) / 2, (my0 + my1) / 2
+                track_cx, track_cy = (tx0 + tx1) / 2, (ty0 + ty1) / 2
+                shift = math.hypot(track_cx - model_cx, track_cy - model_cy)
+                if overlap < 0.2 or shift > 0.5 * max(mx1 - mx0, my1 - my0):
+                    rect = _expand_px(mx0, my0, mx1, my1, LOOSE_PAD_RATIO, width, height)
+                    calibrated = False
         full = _nearest_frame(times[index], frame_times)
         if full <= previous_full:
             if rows and rows[-1] is not None and rows[-1][0] == full:
@@ -1042,7 +1234,11 @@ def _track_sync(
             margin_sec=margin_sec,
             text=text,
         )
-    return MaskTrack(pieces=_finish(pieces, interval, text), method="tracked")
+    return MaskTrack(
+        pieces=_finish(pieces, interval),
+        method="tracked",
+        calibrated=calibrated,
+    )
 
 
 def _cut_template(gray, box: tuple[int, int, int, int]):
@@ -1121,6 +1317,37 @@ def _measured_rect(box, rx, ry, scale, width, height):
     left = rx + x / scale
     top = ry + y / scale
     return _expand_px(left, top, left + w / scale, top + h / scale, PAD_RATIO, width, height)
+
+
+def _model_rect_at(boxes: list[dict], moment: float, width: int, height: int):
+    """在相邻模型样本间线性插值位置，避免把正常运动误判为跟踪漂移。"""
+    valid = sorted(
+        (
+            item
+            for item in boxes
+            if all(name in item for name in ("t", "x", "y", "w", "h"))
+        ),
+        key=lambda item: float(item["t"]),
+    )
+    if not valid:
+        return None
+    times = [float(item["t"]) for item in valid]
+    right = bisect.bisect_left(times, moment)
+    if right == 0:
+        left_box = right_box = valid[0]
+    elif right >= len(valid):
+        left_box = right_box = valid[-1]
+    else:
+        left_box, right_box = valid[right - 1], valid[right]
+    left_time, right_time = float(left_box["t"]), float(right_box["t"])
+    ratio = 0.0 if right_time <= left_time else min(1.0, max(0.0, (moment - left_time) / (right_time - left_time)))
+    values = {
+        name: float(left_box[name]) + (float(right_box[name]) - float(left_box[name])) * ratio
+        for name in ("x", "y", "w", "h")
+    }
+    x0, y0 = values["x"] * width, values["y"] * height
+    x1, y1 = (values["x"] + values["w"]) * width, (values["y"] + values["h"]) * height
+    return x0, y0, x1, y1
 
 
 def _extend_segment(segment, frame_times, margin_sec):
@@ -1258,9 +1485,9 @@ def _separate(pieces: list[MaskPiece]) -> list[MaskPiece]:
     return [item for item in ordered if item.end_sec > item.start_sec]
 
 
-def _finish(pieces: list[MaskPiece], interval: float, text: str) -> list[MaskPiece]:
+def _finish(pieces: list[MaskPiece], interval: float) -> list[MaskPiece]:
     bridged = _bridge_gaps(_separate(pieces), interval)
-    return [_widen_to_text(piece, text) for piece in bridged]
+    return bridged
 
 
 def _snap_down(sec: float, frame_times: list[float]) -> float:

@@ -1,13 +1,13 @@
-import { Button, Empty, InputNumber, Popconfirm, Tabs, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Empty, InputNumber, Popconfirm, Tabs, Tag, Tooltip, Typography } from "antd";
 import type { ComponentProps } from "react";
 
 import { MaskPanel } from "./MaskPanel";
-import type { CutSpan, Mask, Unlocated } from "./types";
+import type { Coverage, CutSpan, Mask, Unlocated } from "./types";
 
 const { Text } = Typography;
 
 /** 行内时间：m:ss，秒保留一位小数。 */
-function formatSec(value: number): string {
+export function formatSec(value: number): string {
   const total = Math.round(Math.max(0, value) * 10) / 10;
   const minutes = Math.floor(total / 60);
   const rest = total - minutes * 60;
@@ -29,6 +29,7 @@ export function CutPlanPanel(props: {
   cuts: CutSpan[];
   masks: Mask[];
   unlocated: Unlocated[];
+  coverage?: readonly Coverage[];
   duration: number;
   margin: number;
   onMargin: (value: number) => void;
@@ -36,8 +37,9 @@ export function CutPlanPanel(props: {
   onSeek: (sec: number, play: boolean) => void;
   maskProps: ComponentProps<typeof MaskPanel>;
 }): JSX.Element {
-  const { cuts, masks, margin, onMargin, onRemoveCut, onSeek, maskProps } = props;
+  const { cuts, masks, coverage, margin, onMargin, onRemoveCut, onSeek, maskProps } = props;
   const totalSec = cuts.reduce((sum, cut) => sum + Math.max(0, cut.end_sec - cut.start_sec), 0);
+  const uncovered = (coverage ?? []).filter((item) => item.status === "uncovered");
 
   const cutList =
     cuts.length === 0 ? (
@@ -109,13 +111,38 @@ export function CutPlanPanel(props: {
   );
 
   return (
-    <Tabs
-      className="cut-plan"
-      size="small"
-      items={[
-        { key: "cuts", label: `删除（${cuts.length} 段）`, children: cutList },
-        { key: "masks", label: `遮挡（${masks.length} 处）`, children: maskBody },
-      ]}
-    />
+    <>
+      {uncovered.length > 0 ? (
+        <Alert
+          type="warning"
+          showIcon
+          message={`${uncovered.length} 处违规点还没有遮盖，导出时会被拦住`}
+          description={
+            <ul style={{ margin: 0, paddingInlineStart: 18 }}>
+              {uncovered.map((item, index) => (
+                <li key={item.finding_id || `${item.text}-${item.start_sec}-${index}`}>
+                  <button
+                    type="button"
+                    className="mask-link"
+                    onClick={() => onSeek(item.start_sec, false)}
+                  >
+                    {item.text || "未命名命中"}（{formatSec(item.start_sec)}）
+                  </button>
+                  {item.reason && <span> · {item.reason}</span>}
+                </li>
+              ))}
+            </ul>
+          }
+        />
+      ) : null}
+      <Tabs
+        className="cut-plan"
+        size="small"
+        items={[
+          { key: "cuts", label: `删除（${cuts.length} 段）`, children: cutList },
+          { key: "masks", label: `遮挡（${masks.length} 处）`, children: maskBody },
+        ]}
+      />
+    </>
   );
 }

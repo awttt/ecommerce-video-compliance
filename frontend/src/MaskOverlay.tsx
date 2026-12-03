@@ -115,7 +115,10 @@ export function MaskOverlay(props: {
     const next = drag.moved ? movedMask(event.clientX, event.clientY) : null;
     dragRef.current = null;
     setDraft(null);
-    if (next) onChange(next);
+    if (next) {
+      const calibratesTrack = applyWhole || next.pieces.length === 1;
+      onChange(calibratesTrack ? { ...next, calibrated: true } : next);
+    }
   }
 
   function drawPoint(event: ReactPointerEvent<HTMLElement>): { x: number; y: number } {
@@ -202,7 +205,7 @@ export function MaskOverlay(props: {
           return (
             <div
               key={`${mask.id}-${index}`}
-              className={`mask-box is-${mask.style}${mask.method === "model_only" ? " is-model-only" : ""}${selected ? " is-selected" : ""}${editable ? "" : " is-locked"}`}
+              className={`mask-box is-${mask.style}${mask.method === "model_only" || mask.calibrated === false ? " is-model-only" : ""}${selected ? " is-selected" : ""}${editable ? "" : " is-locked"}`}
               title={editable ? undefined : "播放中不能拖动，暂停后可调整"}
               style={{
                 left: rect.left,

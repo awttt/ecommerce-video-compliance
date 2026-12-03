@@ -57,6 +57,10 @@ class Finding(BaseModel):
     next_start: float | None = None
     origin: str = "model"
     boxes: list[dict] | None = Field(default=None, exclude=True)
+    # 稳定 id 只在本机串起审计命中和遮挡，不进导出和接口。
+    id: str = Field(default="")
+    box_source: str = Field(default="")
+    model_boxes: list[dict] | None = Field(default=None, exclude=True)
 
     def export_dict(self) -> dict[str, str]:
         return {
@@ -230,6 +234,8 @@ class MaskIn(BaseModel):
     text: str = Field(default="", max_length=80)
     category: str = Field(default="", max_length=20)
     method: str = Field(default="manual", max_length=20)
+    calibrated: bool = True
+    finding_ids: list[str] = Field(default_factory=list, max_length=200)
     pieces: list[MaskPieceIn] = Field(default_factory=list, max_length=300)
 
     @model_validator(mode="after")
@@ -246,6 +252,7 @@ class MasksUpdate(BaseModel):
 class MasksPublic(BaseModel):
     masks: list[MaskIn] = Field(default_factory=list)
     unlocated: list[dict] = Field(default_factory=list)
+    coverage: list[dict] = Field(default_factory=list)
 
 
 class StickerPublic(BaseModel):
@@ -291,6 +298,7 @@ class JobPublic(BaseModel):
     edit_rendered: bool = False
     has_edit_plan: bool = False
     mask_count: int = 0
+    coverage: list[dict] = Field(default_factory=list)
     created_at: str
     updated_at: str
     finished_at: str | None = None
@@ -311,6 +319,7 @@ class SettingUpdate(BaseModel):
     jpeg_q: int | None = Field(default=None, ge=2, le=15)
     detail: Literal["original", "high", "low"] | None = None
     thinking: bool | None = None
+    ocr_full_scan: bool | None = None
     motion_enabled: bool | None = None
     timeout_sec: float | None = Field(default=None, ge=15, le=180)
     mock_mode: bool | None = None
@@ -393,6 +402,7 @@ class SettingPublic(BaseModel):
     jpeg_q: int
     detail: str
     thinking: bool
+    ocr_full_scan: bool = False
     motion_enabled: bool = False
     timeout_sec: float
     mock_mode: bool
@@ -504,6 +514,18 @@ class RechargeOrders(BaseModel):
 
 class CutRequest(BaseModel):
     padding_sec: float = Field(default=0.2, ge=0, le=2)
+    allow_uncovered: bool = False
+
+
+class EditPlanProgress(BaseModel):
+    status: Literal["running", "done", "failed"]
+    message: str
+
+
+class RenderRequest(BaseModel):
+    """渲染请求。allow_uncovered 用来强行渲出还有未遮盖命中的方案。"""
+
+    allow_uncovered: bool = False
 
 
 class CutsUpdate(BaseModel):
@@ -524,6 +546,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "jpeg_q": 5,
     "detail": "original",
     "thinking": False,
+    "ocr_full_scan": False,
     "motion_enabled": False,
     "timeout_sec": 120.0,
     "mock_mode": False,

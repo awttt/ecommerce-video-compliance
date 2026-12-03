@@ -23,6 +23,7 @@ from app.core.mask_track import (
     compress_within_limit,
     merge_mask_list,
     model_only_track,
+    locate_from_index,
     refine_box,
 )
 from app.core.text_index import TextFrame, TextTrack
@@ -210,9 +211,12 @@ def _contains_within(outer: tuple[int, int, int, int], inner: tuple[int, int, in
 
 
 async def test_shifted_model_box_covers_moving_text(tmp_path):
-    """模型框偏到文字旁边时，每帧遮挡仍盖住真值框，边上一侧最多差 12 像素。"""
+    """可信轨迹贴住真值，检测到漂移时退回模型框并要求人工复核。"""
     track, truth, frame_times, _probe, _boxes = await _tracked(tmp_path, "move", fps=1.0, shifted=1)
     assert track.method == "tracked"
+    if not track.calibrated:
+        _assert_shifted_model_boxes(track, truth, frame_times)
+        return
     width, height = SIZE
     for index, (box, opacity) in enumerate(truth):
         if box is None or opacity < VISIBLE or index >= len(frame_times):
@@ -231,7 +235,10 @@ async def test_shifted_model_box_covers_moving_text(tmp_path):
 
 async def test_track_follows_moving_text(tmp_path):
     track, truth, frame_times, probe, _boxes = await _tracked(tmp_path, "move", fps=1.0, shifted=1)
-    _assert_covers(track, truth, frame_times)
+    if track.calibrated:
+        _assert_covers(track, truth, frame_times)
+    else:
+        _assert_shifted_model_boxes(track, truth, frame_times)
     truth_area = max(
         (box[2] - box[0]) * (box[3] - box[1])
         for box, opacity in truth
@@ -239,6 +246,96 @@ async def test_track_follows_moving_text(tmp_path):
     )
     widest = max(piece.w * probe.display_width * piece.h * probe.display_height for piece in track.pieces)
     assert widest <= truth_area * 4
+
+
+def _assert_shifted_model_boxes(track, truth, frame_times) -> None:
+    """漂移帧使用带松边的模型框，并通过 calibrated 状态拦截导出。"""
+    assert track.calibrated is False
+    width, height = SIZE
+    covered = 0
+    for index, (box, opacity) in enumerate(truth):
+        if box is None or opacity < VISIBLE or index >= len(frame_times):
+            continue
+        moment = frame_times[index]
+        pieces = [piece for piece in track.pieces if piece.start_sec - 1e-4 <= moment < piece.end_sec - 1e-6]
+        if pieces and any(_contains_within(_piece_pixels(piece, width, height), box, 12) for piece in pieces):
+            covered += 1
+    assert covered > 0
+
+
+async def test_drift_falls_back_to_model_box_and_marks_uncalibrated(tmp_path):
+    _encoder_or_skip()
+    source = tmp_path / "drift.mp4"
+    truth = make_text_video(source, "static")
+    probe = await probe_video(source)
+    frame_times = await probe_frame_times(source, probe.start_time)
+    boxes = model_samples(truth, fps=1.0, shifted=None)
+    for box in boxes:
+        box["y"] = min(1.0 - box["h"], box["y"] + 40 / SIZE[1])
+    track = await build_track(
+        source,
+        _finding(boxes),
+        probe=probe,
+        frame_times=frame_times,
+        sample_fps=1.0,
+    )
+    assert track is not None
+    assert track.calibrated is False
+    moment = 3.0
+    model_box = min(boxes, key=lambda item: abs(item["t"] - moment))
+    model_center_y = (model_box["y"] + model_box["h"] / 2) * SIZE[1]
+    [piece] = [item for item in track.pieces if item.start_sec <= moment < item.end_sec]
+    output_center_y = (piece.y + piece.h / 2) * SIZE[1]
+    assert output_center_y == pytest.approx(model_center_y, abs=2)
+
+
+async def test_ocr_seed_corrects_model_box_shifted_40_pixels(monkeypatch, tmp_path):
+    from app.core.ocr_anchor import Anchor
+    from app.services.manager import _merge_anchor_boxes
+
+    _encoder_or_skip()
+    source = tmp_path / "ocr-seed.mp4"
+    truth = make_text_video(source, "static")
+    probe = await probe_video(source)
+    frame_times = await probe_frame_times(source, probe.start_time)
+    boxes = []
+    anchors = []
+    for moment in (2.0, 4.0):
+        x0, y0, x1, y1 = truth[int(moment * FPS)][0]
+        boxes.append(
+            {
+                "t": moment,
+                "x": x0 / SIZE[0],
+                "y": (y0 + 40) / SIZE[1],
+                "w": (x1 - x0) / SIZE[0],
+                "h": (y1 - y0) / SIZE[1],
+            }
+        )
+        anchors.append(
+            Anchor(moment, (x0 / SIZE[0], y0 / SIZE[1], (x1 - x0) / SIZE[0], (y1 - y0) / SIZE[1]), "99.9", 1)
+        )
+    finding = _finding(boxes)
+    finding.boxes = _merge_anchor_boxes(finding, anchors)
+    finding.box_source = "ocr"
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("OCR 种子框不应再次按粗框搜索笔画")
+
+    monkeypatch.setattr("app.core.mask_track.refine_box", forbidden)
+    monkeypatch.setattr("app.core.mask_track.measure_strokes", forbidden)
+    track = await build_track(
+        source,
+        finding,
+        probe=probe,
+        frame_times=frame_times,
+        sample_fps=1.0,
+    )
+    assert track is not None and track.method == "tracked"
+    for index, (box, opacity) in enumerate(truth):
+        if box is None or opacity < VISIBLE:
+            continue
+        [piece] = [item for item in track.pieces if item.start_sec <= frame_times[index] < item.end_sec]
+        assert _contains_within(_piece_pixels(piece, *SIZE), box, 4)
 
 
 async def test_track_covers_a_two_frame_flash(tmp_path):
@@ -634,3 +731,108 @@ def test_merge_prefers_ocr_over_tracked_and_model_only():
     assert _merge_pair("model_only", "ocr") == "ocr"
     assert _merge_pair("tracked", "ocr") == "ocr"
     assert _merge_pair("ocr", "manual") == "manual"
+
+
+def test_drifting_track_cannot_invalidate_overlapping_ocr_track():
+    piece = {"start_sec": 46.0, "end_sec": 60.0, "x": 0.4, "y": 0.1, "w": 0.5, "h": 0.07}
+    masks = merge_mask_list(
+        [
+            {"id": "drift", "method": "tracked", "calibrated": False, "pieces": [piece], "finding_ids": ["a"]},
+            {"id": "ocr", "method": "ocr", "calibrated": True, "pieces": [piece], "finding_ids": ["b"]},
+        ]
+    )
+    assert [(mask["calibrated"], mask["finding_ids"]) for mask in masks] == [(False, ["a"]), (True, ["b"])]
+
+
+def test_matching_positions_at_different_times_do_not_merge():
+    first = {"start_sec": 0.0, "end_sec": 2.0, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.08}
+    second = dict(first, start_sec=2.0, end_sec=4.0, x=0.6)
+    left = {"pieces": [first, second]}
+    right = {"pieces": [dict(first, x=0.6), dict(second, x=0.1)]}
+    assert len(merge_mask_list([left, right])) == 2
+
+
+async def test_fixed_text_continues_past_sparse_anchors_without_masking_absence(monkeypatch):
+    from app.core.mask_track import build_fixed_text_track
+    from app.core.ocr_anchor import Anchor
+
+    frame_times = [index / 20 for index in range(200)]
+    box = (0.70, 0.05, 0.23, 0.18)
+    # Both OCR anchors are in the later run. The same text appears at the
+    # start of the video and exits for a full second in between.
+    anchors = [Anchor(moment, box, "固定角标", 1.0) for moment in (6, 8)]
+    width, height = 320, 240
+    background = np.full((height, width), 215, dtype=np.uint8)
+    with_text = background.copy()
+    cv2.putText(with_text, "SALE", (226, 43), cv2.FONT_HERSHEY_SIMPLEX, 0.8, 30, 2)
+
+    async def read(_video, start, end, region, _scale, _start_time):
+        x, y, w, h = region
+        times = [t for t in frame_times if start <= t < end]
+        return times, [
+            (with_text if t < 4 or 5 <= t < 9 else background)[y:y+h, x:x+w]
+            for t in times
+        ]
+
+    monkeypatch.setattr("app.core.mask_track.read_region_frames", read)
+    probe = VideoProbe(duration=10, has_video=True, has_audio=False, width=width, height=height, fps=20)
+    track = await build_fixed_text_track(Path("source.mp4"), probe, frame_times, anchors, scan_whole_video=True)
+    assert track is not None
+    assert [(piece.start_sec, piece.end_sec) for piece in track.pieces] == [(0, 4), (5, 9)]
+
+
+def test_price_and_quantity_on_the_same_ocr_line_share_one_mask():
+    piece = {"start_sec": 3.0, "end_sec": 9.0, "x": 0.095, "y": 0.176, "w": 0.33, "h": 0.055}
+    price = {"category": "价格", "method": "ocr", "pieces": [piece], "finding_ids": ["a"]}
+    quantity = dict(price, category="规格", finding_ids=["b"])
+    [merged] = merge_mask_list([price, quantity])
+    assert merged["finding_ids"] == ["a", "b"]
+    lower_line = dict(quantity, pieces=[dict(piece, y=0.24)])
+    assert len(merge_mask_list([price, lower_line])) == 2
+
+
+def test_merge_unions_finding_ids_in_order():
+    base = {
+        "enabled": True,
+        "manual": False,
+        "style": "mosaic",
+        "sticker": None,
+        "text": "99.9",
+        "category": "价格",
+        "pieces": [
+            {"start_sec": 1.0, "end_sec": 4.0, "x": 0.3, "y": 0.3, "w": 0.25, "h": 0.15}
+        ],
+    }
+    merged = merge_mask_list(
+        [
+            dict(base, id="m1", finding_ids=["a", "b"]),
+            dict(base, id="m2", finding_ids=["b", "c"]),
+        ]
+    )
+    assert len(merged) == 1
+    assert merged[0]["finding_ids"] == ["a", "b", "c"]
+
+
+def test_merge_leaves_masks_without_finding_ids_valid():
+    base = {
+        "enabled": True,
+        "manual": False,
+        "style": "mosaic",
+        "sticker": None,
+        "text": "99.9",
+        "category": "价格",
+        "pieces": [
+            {"start_sec": 1.0, "end_sec": 4.0, "x": 0.3, "y": 0.3, "w": 0.25, "h": 0.15}
+        ],
+    }
+    merged = merge_mask_list([dict(base, id="m1"), dict(base, id="m2")])
+    assert len(merged) == 1
+    assert merged[0]["finding_ids"] == []
+
+
+def test_index_locates_representative_boxes():
+    track = TextTrack(text="99.9", score=0.9, frames=_index_frames(2.0, 5.0))
+    boxes = locate_from_index([track], _index_finding(boxes=None))
+    assert boxes
+    assert all({"t", "x", "y", "w", "h"} <= set(item) for item in boxes)
+    assert [item["t"] for item in boxes] == sorted(item["t"] for item in boxes)
