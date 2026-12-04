@@ -152,9 +152,108 @@ def enable_expr(gates: list[tuple[float, float]]) -> str:
     return _sum_expr([_gate(s, e) for s, e in gates])
 
 
+def pixelate_block(display_w: int, display_h: int) -> int:
+    """检测图上约 12 像素一块。短边按 480 估算缩放，贴回原片后颗粒粗细不变。"""
+    short = min(display_w, display_h)
+    if short <= 0:
+        return 12
+    scale = short / min(short, 480)
+    return max(2, int(math.floor(12 * scale)))
+
+
+def pixelate_rect(piece: dict, display_w: int, display_h: int) -> tuple[int, int, int, int] | None:
+    """0–1 框换成检测帧像素矩形，再外扩 1 像素。左上 floor，右下 ceil。"""
+    try:
+        x, y, w, h = (float(piece[name]) for name in ("x", "y", "w", "h"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in (x, y, w, h)) or w <= 0 or h <= 0:
+        return None
+    x0 = max(0, math.floor(x * display_w - 1))
+    y0 = max(0, math.floor(y * display_h - 1))
+    x1 = min(display_w, math.ceil((x + w) * display_w + 1))
+    y1 = min(display_h, math.ceil((y + h) * display_h + 1))
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return None
+    return x0, y0, x1 - x0, y1 - y0
+
+
+def _merge_pixelate_regions(
+    regions: list[tuple[int, int, int, int, float, float]],
+) -> list[tuple[int, int, int, int, float, float]]:
+    """位置接近的相邻时段并成一块。移动中的字不再每帧一块，滤镜链才跑得动。"""
+    ordered = sorted(regions, key=lambda item: (item[4], item[0], item[1]))
+    merged: list[tuple[int, int, int, int, float, float]] = []
+    for x, y, width, height, start, end in ordered:
+        if not merged:
+            merged.append((x, y, width, height, start, end))
+            continue
+        px, py, pw, ph, pstart, pend = merged[-1]
+        gap = start - pend
+        left, top = min(px, x), min(py, y)
+        right, bottom = max(px + pw, x + width), max(py + ph, y + height)
+        union_w, union_h = right - left, bottom - top
+        # 同一行字在短时间里挪动，并成一块盖住轨迹，避免每帧一次整幅叠加。
+        same_line = gap <= 0.35 and union_w <= max(pw, width) * 3 and union_h <= max(ph, height) * 1.8
+        if same_line:
+            merged[-1] = (left, top, union_w, union_h, pstart, max(pend, end))
+            continue
+        merged.append((x, y, width, height, start, end))
+    return merged
+
+
+def build_pixelate_chain(
+    masks: list[dict],
+    *,
+    display_w: int,
+    display_h: int,
+    start_time: float,
+    half: float,
+    source_label: str = "0:v",
+) -> tuple[list[str], str]:
+    """织梦打码：裁切后最近邻缩小再放大，只在时间窗内叠回去。"""
+    regions: list[tuple[int, int, int, int, float, float]] = []
+    for mask in masks:
+        if not mask.get("enabled", True) or mask.get("style", "mosaic") != "mosaic":
+            continue
+        for piece in mask.get("pieces") or []:
+            rect = pixelate_rect(piece, display_w, display_h)
+            if rect is None:
+                continue
+            start = float(piece["start_sec"]) + start_time - half
+            end = float(piece["end_sec"]) + start_time - half
+            if end <= start:
+                continue
+            regions.append((*rect, start, end))
+    regions = _merge_pixelate_regions(regions)[:100]
+    if not regions:
+        return [], source_label
+    block = pixelate_block(display_w, display_h)
+    # 只把裁块升到 yuv444 再最近邻缩放，避免整幅每段都转一次。
+    parts: list[str] = []
+    current = source_label
+    for index, (x, y, width, height, start, end) in enumerate(regions):
+        down_w = max(1, width // block)
+        down_h = max(1, height // block)
+        parts.append(f"[{current}]split=2[base{index}][part{index}]")
+        current = f"v{index + 1}"
+        parts.append(
+            f"[part{index}]crop={width}:{height}:{x}:{y}:exact=1,format=yuv444p,"
+            f"scale={down_w}:{down_h}:flags=neighbor,scale={width}:{height}:flags=neighbor[pixel{index}]"
+        )
+        parts.append(
+            f"[base{index}][pixel{index}]overlay=x={x}:y={y}:format=auto:"
+            f"enable='gte(t,{start:.6f})*lt(t,{end:.6f})'[v{index + 1}]"
+        )
+    return parts, f"v{len(regions)}"
+
+
 def effect_filter(style: str, sticker: str | None, width: int, height: int, has_gblur: bool) -> str:
-    block = max(8, min(width, height) // 6)
-    mosaic = f"scale={max(1, width // block)}:{max(1, height // block)}:flags=area,scale={width}:{height}:flags=neighbor"
+    block = pixelate_block(width, height)
+    mosaic = (
+        f"scale={max(1, width // block)}:{max(1, height // block)}:flags=neighbor,"
+        f"scale={width}:{height}:flags=neighbor"
+    )
     if style == "blur":
         sigma = max(8.0, min(width, height) / 4)
         if has_gblur:
@@ -177,15 +276,26 @@ def build_mask_chain(
     has_gblur: bool,
     sticker_inputs: dict[str, int],
 ) -> tuple[list[str], str]:
-    """返回 (滤镜片段, 输出标签)。没有启用的遮挡时返回 ([], "0:v")。"""
+    """返回 (滤镜片段, 输出标签)。没有启用的遮挡时返回 ([], "0:v")。
+
+    马赛克走织梦的像素化链。模糊和贴纸仍用原来的动态裁切。
+    """
+    pixel_parts, label = build_pixelate_chain(
+        masks,
+        display_w=display_w,
+        display_h=display_h,
+        start_time=start_time,
+        half=half,
+    )
     laid = []
     for mask in masks:
-        if not mask.get("enabled", True):
+        if not mask.get("enabled", True) or mask.get("style", "mosaic") == "mosaic":
             continue
         laid.extend((mask, layout) for layout in layout_mask(mask, display_w, display_h, start_time, half))
     if not laid:
-        return [], "0:v"
-    parts = ["[0:v]split=" + str(len(laid) + 1) + "[mbase]" + "".join(f"[msrc{i}]" for i in range(len(laid)))]
+        return pixel_parts, label
+    parts = list(pixel_parts)
+    parts.append("[" + label + "]split=" + str(len(laid) + 1) + "[mbase]" + "".join(f"[msrc{i}]" for i in range(len(laid))))
     current = "mbase"
     sticker_layouts: dict[str, list[tuple[int, int, MaskLayout]]] = {}
     for index, (mask, layout) in enumerate(laid):

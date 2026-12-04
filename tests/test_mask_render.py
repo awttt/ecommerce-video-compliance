@@ -10,7 +10,7 @@ import pytest
 
 from app.core.editor import normalize_cuts, render_clean_video
 from app.core.ffmpeg import probe_frame_times, probe_video
-from app.core.mask_render import build_mask_chain, effect_filter, layout_mask
+from app.core.mask_render import build_mask_chain, build_pixelate_chain, effect_filter, layout_mask
 from app.core.mask_track import build_track
 from app.schemas import Finding
 from tests.mask_video import SIZE, make_text_video, model_samples
@@ -147,6 +147,34 @@ def test_disabled_and_empty_masks_pass_through():
     piece = _piece(0.0, 1.0)
     assert _chain([{"enabled": False, "pieces": [piece]}]) == ([], "0:v")
     assert _chain([{"enabled": True, "pieces": []}]) == ([], "0:v")
+
+
+def test_mosaic_uses_zhimeng_pixelate_chain():
+    filters, output = build_pixelate_chain(
+        [{"enabled": True, "style": "mosaic", "pieces": [_piece(1.0, 2.0)]}],
+        display_w=SIZE[0],
+        display_h=SIZE[1],
+        start_time=0.0,
+        half=0.0,
+    )
+    graph = ";".join(filters)
+    assert output == "v1"
+    assert graph.startswith("[0:v]split=2")
+    assert "format=yuv444p" in graph
+    assert "exact=1" in graph
+    assert "flags=neighbor" in graph
+    assert "enable=" in graph
+    chain, label = build_mask_chain(
+        [{"enabled": True, "style": "mosaic", "pieces": [_piece(1.0, 2.0)]}],
+        display_w=SIZE[0],
+        display_h=SIZE[1],
+        start_time=0.0,
+        half=0.0,
+        has_gblur=False,
+        sticker_inputs={},
+    )
+    assert label == "v1"
+    assert chain == filters
 
 
 def test_effect_filters():

@@ -98,3 +98,34 @@ def iou(a: dict, b: dict) -> float:
 
 def center_distance(a: dict, b: dict) -> float:
     return math.hypot((a["x"] + a["w"] / 2) - (b["x"] + b["w"] / 2), (a["y"] + a["h"] / 2) - (b["y"] + b["h"] / 2))
+
+
+def source_frame_box(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    *,
+    width: int,
+    height: int,
+    pad: int = 1,
+) -> tuple[float, float, float, float] | None:
+    """检测帧像素框外扩后转成 0–1。左上向下取整，右下向上取整，只放大不缩小。
+
+    和织梦打码映射一样：框必须盖住检测帧上的文字边缘，不能因为除法或四舍五入缩进一列。
+    """
+    if width <= 0 or height <= 0 or pad < 0:
+        return None
+    if not all(math.isfinite(value) for value in (x0, y0, x1, y1)):
+        return None
+    left, right = sorted((float(x0), float(x1)))
+    top, bottom = sorted((float(y0), float(y1)))
+    if right <= left or bottom <= top:
+        return None
+    x = max(0, math.floor(left - pad))
+    y = max(0, math.floor(top - pad))
+    right_px = min(width, math.ceil(right + pad))
+    bottom_px = min(height, math.ceil(bottom + pad))
+    if right_px <= x or bottom_px <= y:
+        return None
+    return (x / width, y / height, (right_px - x) / width, (bottom_px - y) / height)

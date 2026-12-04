@@ -19,6 +19,7 @@ from pathlib import Path
 
 from app import paths
 from app.core import ocr
+from app.core.bbox import source_frame_box
 from app.core.ffmpeg import VideoProbe, extract_one_frame
 from app.core.ocr import OcrEngine, OcrLine
 from app.core.text_index import normalize_text, text_similarity
@@ -27,7 +28,7 @@ from app.schemas import Finding
 log = logging.getLogger(__name__)
 MAX_ANCHORS = 6
 MAX_JOB_FRAMES = 120
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 _CACHE_LOCK = threading.RLock()
 
 
@@ -286,16 +287,17 @@ def match_anchor_text(
         bounds = _line_box(line)
         if bounds is None:
             continue
-        x0 = min(width, max(0.0, crop_origin[0] + bounds[0] * crop_scale[0]))
-        y0 = min(height, max(0.0, crop_origin[1] + bounds[1] * crop_scale[1]))
-        x1 = min(width, max(0.0, crop_origin[0] + bounds[2] * crop_scale[0]))
-        y1 = min(height, max(0.0, crop_origin[1] + bounds[3] * crop_scale[1]))
-        if x1 <= x0 or y1 <= y0:
+        x0 = crop_origin[0] + bounds[0] * crop_scale[0]
+        y0 = crop_origin[1] + bounds[1] * crop_scale[1]
+        x1 = crop_origin[0] + bounds[2] * crop_scale[0]
+        y1 = crop_origin[1] + bounds[3] * crop_scale[1]
+        box = source_frame_box(x0, y0, x1, y1, width=width, height=height)
+        if box is None:
             continue
         anchors.append(
             Anchor(
                 t=float(t),
-                box=(x0 / width, y0 / height, (x1 - x0) / width, (y1 - y0) / height),
+                box=box,
                 text=line.text,
                 score=min(1.0, max(0.0, line.score * max(similarity, 0.6))),
             )

@@ -1185,7 +1185,12 @@ def _track_sync(
                 model_cx, model_cy = (mx0 + mx1) / 2, (my0 + my1) / 2
                 track_cx, track_cy = (tx0 + tx1) / 2, (ty0 + ty1) / 2
                 shift = math.hypot(track_cx - model_cx, track_cy - model_cy)
-                if overlap < 0.2 or shift > 0.5 * max(mx1 - mx0, my1 - my0):
+                if ocr_seed:
+                    # 检测框是这一帧的像素事实。跟踪可以再盖大，不能缩进文字边缘。
+                    rect = _union_rect(rect, (mx0, my0, mx1, my1))
+                    if overlap < 0.2 or shift > 0.5 * max(mx1 - mx0, my1 - my0):
+                        calibrated = False
+                elif overlap < 0.2 or shift > 0.5 * max(mx1 - mx0, my1 - my0):
                     rect = _expand_px(mx0, my0, mx1, my1, LOOSE_PAD_RATIO, width, height)
                     calibrated = False
         full = _nearest_frame(times[index], frame_times)

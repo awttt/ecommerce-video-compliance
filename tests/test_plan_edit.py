@@ -168,7 +168,7 @@ def test_plan_edit_builds_and_saves_the_index_once(tmp_path, monkeypatch):
     saved: list[str] = []
     calls: list[float] = []
 
-    async def fake_build(video, probe, *, fps=8.0, progress=None, engine=None):
+    async def fake_build(video, probe, *, fps=5.0, progress=None, engine=None):
         calls.append(fps)
         if progress is not None:
             progress(1, 2)
@@ -189,7 +189,7 @@ def test_plan_edit_builds_and_saves_the_index_once(tmp_path, monkeypatch):
         state = get_manager()._jobs[body["id"]]
         message = state.message
 
-    assert calls == [8.0]
+    assert calls == [5.0]
     assert saved
     assert {item["method"] for item in masks} == {"ocr"}
     assert "已生成剪辑方案" in message
@@ -239,39 +239,36 @@ def _replace_findings(body: dict, findings: list[Finding]) -> None:
     _state(body).findings = findings
 
 
-def test_default_plan_uses_anchors_and_preserves_the_model_boxes(tmp_path, monkeypatch):
-    from app.core.ocr_anchor import Anchor
-
+def test_default_plan_uses_ocr_frame_boxes_and_keeps_model_boxes(tmp_path, monkeypatch):
     monkeypatch.setenv("EVC_INLINE_JOBS", "1")
     monkeypatch.setenv("EVC_MOCK", "1")
     monkeypatch.setattr("app.core.ocr.available", lambda: True)
     monkeypatch.setattr("app.core.ocr.get_engine", _NoAnchorEngine)
     original = {"t": 0.5, "x": 0.7, "y": 0.75, "w": 0.2, "h": 0.1}
-    seen = []
 
-    async def fake_anchors(_source, _probe, finding, _times, **_kwargs):
-        seen.append(finding.boxes)
-        return [Anchor(0.5, (0.1, 0.1, 0.2, 0.1), "¥199", 1.0)]
+    async def fake_build(*_args, **_kwargs):
+        return [CANNED]
 
-    async def forbidden(*_args, **_kwargs):
-        pytest.fail("默认设置不应扫描整片文字")
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("整片 OCR 已对上原文，不应再抽锚点")
 
-    monkeypatch.setattr("app.services.manager.anchors_for_finding", fake_anchors)
-    monkeypatch.setattr("app.services.manager.build_index", forbidden)
+    monkeypatch.setattr("app.services.manager.build_index", fake_build)
+    monkeypatch.setattr("app.services.manager.load_index", lambda job_id, *, key: None)
+    monkeypatch.setattr("app.services.manager.anchors_for_finding", forbidden)
     with TestClient(create_app()) as client:
         sign_in()
         body = _upload(client, tmp_path)
         _replace_findings(body, [_picture(end=1.5, boxes=[original])])
-        for _ in range(2):
-            _plan(client, body["id"])
-            _state(body).findings = client.portal.call(get_manager().db.get_findings, body["id"])
-            [finding] = _state(body).findings
-            assert finding.box_source == "ocr"
-            assert finding.model_boxes == [original]
-            assert finding.boxes[0]["y"] == 0.1
+        _plan(client, body["id"])
+        _state(body).findings = client.portal.call(get_manager().db.get_findings, body["id"])
+        finding = next(item for item in _state(body).findings if item.text == "¥199")
+        assert finding.box_source == "ocr"
+        assert finding.model_boxes == [original]
+        assert finding.boxes
+        assert finding.boxes[0]["y"] == pytest.approx(0.8)
         [mask] = _masks(client, body["id"])
         assert mask["method"] == "ocr"
-    assert seen == [[original], [original]]
+        assert mask["pieces"]
 
 
 def test_missing_box_is_located_by_the_text_index(tmp_path, monkeypatch):

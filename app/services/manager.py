@@ -117,7 +117,7 @@ log = logging.getLogger(__name__)
 
 TERMINAL = {"done", "failed", "cancelled"}
 # 整片文字索引的扫描帧率，和 text_index.build_index 的默认值保持一致
-SCAN_FPS = 8.0
+SCAN_FPS = 5.0
 INDEX_MESSAGE_INTERVAL = 0.5
 # 补坐标：每条命中只试一次，每个任务最多 20 次，超时按 120 秒算。
 BOX_RETRY_LIMIT = 20
@@ -2436,18 +2436,43 @@ class JobManager:
         unlocated: list[dict] = []
         pictures = [item for item in usable if item.source == "画面"]
         index_tracks: list[TextTrack] | None = None
+        index_hits: dict[int, object] = {}
         ocr_engine = None
         if pictures and ocr.available():
             try:
                 ocr_engine = await asyncio.to_thread(ocr.get_engine)
             except Exception as exc:
                 log.warning("OCR 引擎不可用，退回模板跟踪：%s", exc)
-        if pictures and ocr_engine is not None and bool(self._settings.get("ocr_full_scan", False)):
+        if pictures and ocr_engine is not None:
             try:
                 index_tracks = await self._text_index(job_id, source, probe, state)
             except Exception as exc:
                 log.warning("文字索引不可用，退回 OCR 锚点：%s", exc)
                 index_tracks = None
+        if index_tracks:
+            for finding in pictures:
+                track = build_track_from_index(
+                    index_tracks,
+                    finding,
+                    probe=probe,
+                    frame_times=frame_times,
+                    sample_fps=state.fps,
+                    margin_sec=margin,
+                )
+                if track is None:
+                    continue
+                index_hits[id(finding)] = track
+                if finding.model_boxes is None and finding.boxes:
+                    finding.model_boxes = list(finding.boxes)
+                boxes = locate_from_index(index_tracks, finding)
+                if boxes:
+                    finding.boxes = boxes
+                finding.box_source = "ocr"
+            if index_hits:
+                try:
+                    await self.db.replace_findings(job_id, state.findings)
+                except Exception as exc:
+                    log.warning("OCR 帧坐标写库失败：%s", exc)
         anchor_groups: dict[int, list[list[Anchor]]] = {}
         model_findings = {
             id(item): item.model_copy(update={"boxes": item.model_boxes, "box_source": "model"})
@@ -2459,6 +2484,8 @@ class JobManager:
         anchored_findings = 0
         if ocr_engine is not None:
             for number, finding in enumerate(pictures, start=1):
+                if id(finding) in index_hits:
+                    continue
                 model_finding = model_findings.get(id(finding), finding)
                 now = time.monotonic()
                 if number == 1 or now - last_anchor_message >= INDEX_MESSAGE_INTERVAL:
@@ -2606,6 +2633,23 @@ class JobManager:
                 state.message = f"正在生成遮挡 {number}/{len(pictures)}"
                 self._publish(state)
                 last_track_message = now
+            if id(finding) in index_hits:
+                track = index_hits[id(finding)]
+                masks.append(
+                    {
+                        "enabled": True,
+                        "manual": False,
+                        "style": "mosaic",
+                        "sticker": None,
+                        "text": finding.text,
+                        "category": finding.category,
+                        "method": "ocr",
+                        "calibrated": getattr(track, "calibrated", True),
+                        "finding_ids": [finding.id],
+                        "pieces": [asdict(piece) for piece in track.pieces],
+                    }
+                )
+                continue
             grouped = anchor_groups.get(id(finding))
             if grouped:
                 for group in grouped:

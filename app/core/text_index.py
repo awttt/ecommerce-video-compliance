@@ -21,7 +21,7 @@ from pathlib import Path
 
 from app import paths
 from app.core import ocr
-from app.core.bbox import center_distance, iou
+from app.core.bbox import center_distance, iou, source_frame_box
 from app.core.ffmpeg import (
     VideoProbe,
     decode_bytes,
@@ -235,18 +235,15 @@ def _clamp01(value: float) -> float:
 
 
 def _detections(lines: list[OcrLine], width: int, height: int) -> list[dict]:
-    """把四边形的外接矩形换算成 0–1 的 (x, y, w, h)。"""
+    """四边形收成检测帧像素框，外扩 1 像素后再换成 0–1。不把边缘四舍五入缩进去。"""
     found: list[dict] = []
     for line in lines:
         xs = [point[0] for point in line.quad]
         ys = [point[1] for point in line.quad]
-        x = _clamp01(min(xs) / width)
-        y = _clamp01(min(ys) / height)
-        w = _clamp01(max(xs) / width) - x
-        h = _clamp01(max(ys) / height) - y
-        if w <= 0 or h <= 0:
+        box = source_frame_box(min(xs), min(ys), max(xs), max(ys), width=width, height=height)
+        if box is None:
             continue
-        found.append({"x": x, "y": y, "w": w, "h": h, "score": float(line.score)})
+        found.append({"x": box[0], "y": box[1], "w": box[2], "h": box[3], "score": float(line.score)})
     return found
 
 

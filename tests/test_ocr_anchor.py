@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from app.core.bbox import source_frame_box
 from app.core.ffmpeg import Frame, VideoProbe
 from app.core.ocr import OcrEngine, OcrLine
 from app.core.ocr_anchor import (
@@ -135,6 +136,16 @@ async def test_real_ocr_smoke_finds_the_known_price_box():
     )
 
 
+def test_source_frame_box_expands_one_pixel_and_never_shrinks():
+    assert source_frame_box(10.2, 20.8, 40.1, 50.2, width=100, height=80) == (
+        9 / 100,
+        19 / 80,
+        33 / 100,
+        33 / 80,
+    )
+    assert source_frame_box(0.2, 0.2, 1.2, 1.2, width=8, height=8, pad=1) == (0.0, 0.0, 3 / 8, 3 / 8)
+
+
 def test_match_anchor_text_converts_crop_coordinates_to_frame_coordinates():
     got = match_anchor_text(
         "9.9元60张",
@@ -145,7 +156,7 @@ def test_match_anchor_text_converts_crop_coordinates_to_frame_coordinates():
     )
     assert len(got) == 1
     assert got[0].t == 3.0
-    assert got[0].box == pytest.approx((0.15, 0.4, 0.2, 0.08))
+    assert got[0].box == pytest.approx((59 / 400, 119 / 300, 82 / 400, 26 / 300))
     assert got[0].text == "9.9元60张"
     assert got[0].score == pytest.approx(0.9)
 
@@ -169,7 +180,7 @@ def test_match_anchor_text_maps_resized_crop_coordinates():
         crop_origin=(50, 100),
         crop_scale=(2.0, 1.5),
     )
-    assert anchor.box == pytest.approx((0.175, 0.4333333, 0.4, 0.12))
+    assert anchor.box == pytest.approx((69 / 400, 129 / 300, 162 / 400, 38 / 300))
 
 
 def test_model_box_selects_nearest_match_and_unboxed_finding_keeps_all():
