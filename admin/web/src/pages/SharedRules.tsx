@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, App as AntApp, Button, Card, Checkbox, Form, Input, Modal, Select, Space, Table, Tabs, Typography } from "antd";
+import { Alert, App as AntApp, Button, Card, Checkbox, Form, Input, Modal, Popconfirm, Select, Space, Table, Tabs, Typography } from "antd";
 import { useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { ApiError, api } from "../api";
 import { when } from "../format";
+import { batchConfirmText, batchOutcome, keptSelection, reviewableIds, type BatchReviewResult } from "../ruleReviewBatch";
 import type { Tenant, User } from "../types";
 import { PageHead, PageLoading, RefreshButton } from "../ui";
 
@@ -111,6 +112,8 @@ export function SharedRules() {
   const [tenantId, setTenantId] = useState<number | undefined>(user.tenant_id ?? undefined);
   const [tab, setTab] = useState(reviewer ? "pending" : "current");
   const [rejectId, setRejectId] = useState<number | null>(null);
+  const [batchRejectOpen, setBatchRejectOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [viewing, setViewing] = useState<RuleSubmission | null>(null);
   const tenants = useQuery({
     queryKey: ["tenants"],
@@ -170,7 +173,28 @@ export function SharedRules() {
     onError: (error) => message.error(error instanceof ApiError ? error.message : "审批失败"),
   });
 
+  const batch = useMutation({
+    mutationFn: (payload: { action: "approve" | "reject"; ids: number[]; remark?: string }) =>
+      api<BatchReviewResult>(`/v1/company-rules/submissions/batch-${payload.action}`, {
+        method: "POST",
+        body: JSON.stringify({ ids: payload.ids, remark: payload.remark ?? "" }),
+      }),
+    onSuccess: (data, payload) => {
+      setBatchRejectOpen(false);
+      setSelectedIds([]);
+      const outcome = batchOutcome(payload.action, data);
+      if (outcome.level === "success") message.success(outcome.text);
+      else if (outcome.level === "warning") message.warning(outcome.text);
+      else message.error(outcome.text);
+      refresh();
+    },
+    onError: (error) => message.error(error instanceof ApiError ? error.message : "审批失败"),
+  });
+
   const waiting = pending.data ?? [];
+  const reviewable = reviewableIds(waiting, user.id);
+  const selected = keptSelection(selectedIds, reviewable);
+  const busy = review.isPending || batch.isPending;
   const current = document.data;
   const loading =
     (user.role === "platform_admin" && tenants.isLoading) ||
@@ -228,37 +252,73 @@ export function SharedRules() {
                     key: "pending",
                     label: `待审 ${waiting.length}`,
                     children: (
-                      <Table
-                        rowKey="id"
-                        pagination={false}
-                        dataSource={waiting}
-                        locale={{ emptyText: "没有待审规则" }}
-                        columns={[
-                          { title: "提交人", dataIndex: "member_name" },
-                          { title: "操作", dataIndex: "op_label", width: 72 },
-                          { title: "内容", dataIndex: "summary" },
-                          { title: "时间", dataIndex: "created_at", width: 160, render: (value: string) => when(value) },
-                          {
-                            title: "操作",
-                            render: (_value, row) =>
-                              row.member_id === user.id ? (
-                                "请由另一位公司管理员审批"
-                              ) : (
-                                <Space>
-                                  <Button type="link" size="small" onClick={() => setViewing(row)}>
-                                    查看
-                                  </Button>
-                                  <Button type="link" size="small" onClick={() => review.mutate({ id: row.id, action: "approve" })}>
-                                    通过
-                                  </Button>
-                                  <Button type="link" size="small" danger onClick={() => setRejectId(row.id)}>
-                                    驳回
-                                  </Button>
-                                </Space>
-                              ),
-                          },
-                        ]}
-                      />
+                      <>
+                        <Space style={{ marginBottom: 12 }}>
+                          <Popconfirm
+                            title="批量通过"
+                            description={batchConfirmText("approve", selected.length)}
+                            okText="通过"
+                            cancelText="取消"
+                            disabled={!selected.length || busy}
+                            onConfirm={() => batch.mutate({ action: "approve", ids: selected })}
+                          >
+                            <Button
+                              type="primary"
+                              disabled={!selected.length || busy}
+                              loading={batch.isPending && batch.variables?.action === "approve"}
+                            >
+                              批量通过
+                            </Button>
+                          </Popconfirm>
+                          <Button danger disabled={!selected.length || busy} onClick={() => setBatchRejectOpen(true)}>
+                            批量驳回
+                          </Button>
+                        </Space>
+                        <Table
+                          rowKey="id"
+                          pagination={false}
+                          dataSource={waiting}
+                          locale={{ emptyText: "没有待审规则" }}
+                          rowSelection={{
+                            selectedRowKeys: selected,
+                            onChange: (keys) => {
+                              const allowed = new Set(reviewable);
+                              setSelectedIds(keys.map((key) => Number(key)).filter((id) => allowed.has(id)));
+                            },
+                            getCheckboxProps: (row) => ({ disabled: row.member_id === user.id }),
+                          }}
+                          columns={[
+                            { title: "提交人", dataIndex: "member_name" },
+                            { title: "操作", dataIndex: "op_label", width: 72 },
+                            { title: "内容", dataIndex: "summary" },
+                            { title: "时间", dataIndex: "created_at", width: 160, render: (value: string) => when(value) },
+                            {
+                              title: "操作",
+                              render: (_value, row) =>
+                                row.member_id === user.id ? (
+                                  "请由另一位公司管理员审批"
+                                ) : (
+                                  <Space>
+                                    <Button type="link" size="small" onClick={() => setViewing(row)}>
+                                      查看
+                                    </Button>
+                                    <Button
+                                      type="link"
+                                      size="small"
+                                      disabled={busy}
+                                      onClick={() => review.mutate({ id: row.id, action: "approve" })}
+                                    >
+                                      通过
+                                    </Button>
+                                    <Button type="link" size="small" danger disabled={busy} onClick={() => setRejectId(row.id)}>
+                                      驳回
+                                    </Button>
+                                  </Space>
+                                ),
+                            },
+                          ]}
+                        />
+                      </>
                     ),
                   },
                 ]
@@ -322,6 +382,20 @@ export function SharedRules() {
             <Input.TextArea rows={3} maxLength={200} />
           </Form.Item>
           <Button danger type="primary" htmlType="submit" loading={review.isPending}>
+            驳回
+          </Button>
+        </Form>
+      </Modal>
+      <Modal title="批量驳回" open={batchRejectOpen} onCancel={() => setBatchRejectOpen(false)} footer={null} destroyOnClose>
+        <Form
+          layout="vertical"
+          onFinish={(values: { remark: string }) => batch.mutate({ action: "reject", ids: selected, remark: values.remark })}
+        >
+          <Typography.Paragraph>{batchConfirmText("reject", selected.length)}</Typography.Paragraph>
+          <Form.Item name="remark" label="原因" rules={[{ required: true, message: "请填写驳回原因" }]}>
+            <Input.TextArea rows={3} maxLength={200} />
+          </Form.Item>
+          <Button danger type="primary" htmlType="submit" loading={batch.isPending} disabled={!selected.length}>
             驳回
           </Button>
         </Form>

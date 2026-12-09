@@ -42,6 +42,7 @@ from admin_app.security import (
 )
 from admin_app.company_rules import (
     approve_company_rule,
+    batch_review_company_rules,
     document_dict,
     list_own_submissions,
     list_pending_submissions,
@@ -213,6 +214,11 @@ class RuleChangesBody(BaseModel):
 class ReviewBody(BaseModel):
     remark: str = ""
     force: bool = False
+
+
+class ReviewBatchBody(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    remark: str = ""
 
 
 class SettingsBody(BaseModel):
@@ -1127,6 +1133,40 @@ def get_own_company_rule_submissions(request: Request, db: Session = Depends(get
 def get_pending_company_rule_submissions(request: Request, db: Session = Depends(get_db)) -> list:
     actor = _shared_actor(request, db)
     return [company_submission_dict(db, row) for row in list_pending_submissions(db, actor)]
+
+
+@router.post("/company-rules/submissions/batch-approve")
+def post_company_rule_batch_approve(
+    body: ReviewBatchBody,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict:
+    actor = _shared_actor(request, db)
+    return batch_review_company_rules(
+        db,
+        actor,
+        body.ids,
+        action="approve",
+        comment=body.remark,
+        ip=client_ip(request),
+    )
+
+
+@router.post("/company-rules/submissions/batch-reject")
+def post_company_rule_batch_reject(
+    body: ReviewBatchBody,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict:
+    actor = _shared_actor(request, db)
+    return batch_review_company_rules(
+        db,
+        actor,
+        body.ids,
+        action="reject",
+        comment=body.remark,
+        ip=client_ip(request),
+    )
 
 
 @router.post("/company-rules/submissions/{submission_id}/approve")

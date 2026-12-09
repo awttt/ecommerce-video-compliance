@@ -896,3 +896,63 @@ def reject_company_rule(
     db.commit()
     db.refresh(row)
     return row
+
+
+_MAX_BATCH = 100
+
+
+def _batch_ids(raw: list[int]) -> list[int]:
+    ids: list[int] = []
+    seen: set[int] = set()
+    for value in raw:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise DomainError(400, "规则编号不正确")
+        if value in seen:
+            continue
+        seen.add(value)
+        ids.append(value)
+    if not ids:
+        raise DomainError(400, "请选择要审核的规则")
+    if len(ids) > _MAX_BATCH:
+        raise DomainError(400, "一次最多审核 100 条")
+    return ids
+
+
+def batch_review_company_rules(
+    db: Session,
+    actor: Member,
+    submission_ids: list[int],
+    *,
+    action: str,
+    comment: str = "",
+    ip: str = "",
+) -> dict:
+    """按单条通过或驳回逐条处理。没有审核权限时整单拒绝。
+
+    某一条不存在、已经审过、不是本公司或是自己提交的，记入失败，不影响已经完成的其他条。
+    驳回原因和单条一样必填；原因没填或超长时整单不改。
+    """
+    if action not in ("approve", "reject"):
+        raise DomainError(400, "审核动作不正确")
+    _require_review(actor)
+    if actor.tenant_id is None:
+        raise DomainError(403, "没有权限")
+    note = (comment or "").strip()
+    if action == "reject" and not note:
+        raise DomainError(400, "驳回需要填写原因")
+    if len(note) > 200:
+        raise DomainError(400, "说明不能超过 200 字")
+    ids = _batch_ids(submission_ids)
+    review = approve_company_rule if action == "approve" else reject_company_rule
+    results: list[dict] = []
+    succeeded = 0
+    for submission_id in ids:
+        try:
+            row = review(db, actor, submission_id, comment=note, ip=ip)
+        except DomainError as exc:
+            db.rollback()
+            results.append({"id": submission_id, "ok": False, "detail": exc.detail, "submission": None})
+            continue
+        succeeded += 1
+        results.append({"id": row.id, "ok": True, "detail": "", "submission": submission_dict(db, row)})
+    return {"succeeded": succeeded, "failed": len(results) - succeeded, "results": results}
