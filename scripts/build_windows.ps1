@@ -36,6 +36,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller 失败，退出码 $LASTEXITCODE"
 }
 
+Copy-Item (Join-Path $Root "packaging\VideoCompliance.exe.config") (Join-Path $Root "dist\VideoCompliance\VideoCompliance.exe.config") -Force
+
 Write-Host ""
 Write-Host "打包完成：dist\VideoCompliance\VideoCompliance.exe"
 Write-Host "请安装 FFmpeg，或把 ffmpeg.exe 和 ffprobe.exe 放到 exe 同一目录。"

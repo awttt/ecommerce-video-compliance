@@ -7,6 +7,7 @@ PERMISSIONS: dict[str, set[str]] = {
         "audit.read.all",
         "settings.write",
         "image.workbench",
+        "shared_rule.review",
     },
     "tenant_admin": {
         "member.manage",

@@ -159,7 +159,17 @@ jobs:
           $ErrorActionPreference = "Stop"
           $env:EVC_DATA_DIR = Join-Path $env:RUNNER_TEMP "evc-data"
           # 用户启动的是装好的程序。解压目录在构建机上能起来，不能代替这一步。
+          # --no-window 不导入 pywebview。下载安装后的崩溃发生在打开窗口时，所以先单独检查。
           $exe = Join-Path $env:LOCALAPPDATA "Programs\VideoCompliance\VideoCompliance.exe"
+          $webview = Start-Process -FilePath $exe -ArgumentList @("--check-webview") -PassThru -WindowStyle Hidden -WorkingDirectory (Split-Path $exe)
+          if (-not $webview.WaitForExit(90000)) {
+            Stop-Process -Id $webview.Id -Force -ErrorAction SilentlyContinue
+            throw "desktop webview check timed out"
+          }
+          if ($webview.ExitCode -ne 0) {
+            throw "desktop webview check failed with code $($webview.ExitCode)"
+          }
+          Write-Host "desktop webview import ok"
           $proc = Start-Process -FilePath $exe -ArgumentList @("--no-window", "--port", "8765") -PassThru -WorkingDirectory (Split-Path $exe)
           try {
             $ok = $false

@@ -20,6 +20,25 @@ foreach ($name in @("python312.dll", "python3.dll", "VCRUNTIME140.dll", "VCRUNTI
     }
 }
 
+$config = Join-Path $AppDir "VideoCompliance.exe.config"
+if (-not (Test-Path -LiteralPath $config)) {
+    throw "missing $config"
+}
+$configText = Get-Content -Raw -LiteralPath $config
+if ($configText -notmatch 'loadFromRemoteSources\s+enabled="true"') {
+    throw "$config must enable loadFromRemoteSources"
+}
+
+$runtime = Join-Path $internal "pythonnet\runtime\Python.Runtime.dll"
+if (-not (Test-Path -LiteralPath $runtime)) {
+    throw "missing $runtime"
+}
+$clrLoader = Get-ChildItem -LiteralPath $internal -Recurse -Filter "ClrLoader.dll" -File -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+if (-not $clrLoader) {
+    throw "missing ClrLoader.dll under $internal"
+}
+
 $forbidden = @(
     Get-ChildItem -LiteralPath $internal -Recurse -File | Where-Object {
         $_.Name -like "api-ms-win-*.dll" -or

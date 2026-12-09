@@ -96,9 +96,10 @@ def test_defaults_submit_review_and_direct_edit(tmp_path, monkeypatch):
         assert still["note"] == ""
 
         assert client.get("/v1/company-rules/submissions/pending", headers=member).status_code == 403
-        assert client.get("/v1/company-rules/submissions/pending", headers=platform).status_code == 403
+        platform_pending = client.get("/v1/company-rules/submissions/pending", headers=platform)
+        assert platform_pending.status_code == 200, platform_pending.text
+        assert {phrase_id, ignore_id, note_id} <= {item["id"] for item in platform_pending.json()}
         assert client.post(f"/v1/company-rules/submissions/{phrase_id}/approve", headers=member, json={}).status_code == 403
-        assert client.post(f"/v1/company-rules/submissions/{phrase_id}/approve", headers=platform, json={}).status_code == 403
         cross = client.post(f"/v1/company-rules/submissions/{phrase_id}/approve", headers=other_company, json={})
         assert cross.status_code == 403
         assert "本公司" in cross.json()["detail"]
@@ -334,7 +335,6 @@ def test_batch_review_company_rule_submissions(tmp_path, monkeypatch):
         member = _login(client, "zhang@jiecheng.com")
         company_admin = _login(client, "li@jiecheng.com")
         other_company = _login(client, "zhou@youpin.com")
-        platform = _login(client, "admin@yujing.local")
 
         before = _doc(client, member)
         version = before["version"]
@@ -382,12 +382,6 @@ def test_batch_review_company_rule_submissions(tmp_path, monkeypatch):
             json={"ids": [phrase_id]},
         )
         assert denied_member.status_code == 403
-        denied_platform = client.post(
-            "/v1/company-rules/submissions/batch-approve",
-            headers=platform,
-            json={"ids": [phrase_id]},
-        )
-        assert denied_platform.status_code == 403
         outsider_try = client.post(
             "/v1/company-rules/submissions/batch-reject",
             headers=other_company,
@@ -556,3 +550,240 @@ def test_batch_review_company_rule_submissions(tmp_path, monkeypatch):
         db.close()
         assert actions.count("company_rule.approve") == 3
         assert actions.count("company_rule.reject") == 1
+
+
+def test_platform_admin_reviews_company_rule_submissions(tmp_path, monkeypatch):
+    """总管理员（platform_admin）可单条和批量审批各公司提交，普通用户仍然不行。"""
+    with _client(tmp_path, monkeypatch) as client:
+        member = _login(client, "zhang@jiecheng.com")
+        company_admin = _login(client, "li@jiecheng.com")
+        other_member = _login(client, "chen@youpin.com")
+        other_company = _login(client, "zhou@youpin.com")
+        platform = _login(client, "admin@yujing.local")
+
+        platform_me = client.get("/v1/auth/me", headers=platform).json()
+        admin_me = client.get("/v1/auth/me", headers=company_admin).json()
+        member_me = client.get("/v1/auth/me", headers=member).json()
+        assert platform_me["role"] == "platform_admin"
+        assert platform_me["tenant_id"] is None
+        assert set(platform_me["permissions"]) == {
+            "audit.read.all",
+            "image.workbench",
+            "member.manage",
+            "quota.allocate",
+            "settings.write",
+            "shared_rule.review",
+            "tenant.manage",
+            "usage.read.all",
+        }
+        assert set(admin_me["permissions"]) == {
+            "audit.read.tenant",
+            "image.workbench",
+            "member.manage",
+            "quota.allocate",
+            "shared_rule.review",
+            "shared_rule.submit",
+            "usage.read.tenant",
+        }
+        assert set(member_me["permissions"]) == {
+            "audit.read.self",
+            "image.workbench",
+            "shared_rule.submit",
+            "usage.read.self",
+        }
+        assert platform_me["pending_rules"] == 0
+        assert member_me["pending_rules"] == 0
+
+        denied_submit = _submit(
+            client,
+            platform,
+            [{"op": "add", "target": "phrase", "after": {"text": "总管自提", "category": "价格", "source": "口播"}}],
+        )
+        assert denied_submit.status_code == 403
+
+        jie_before = _doc(client, member)
+        you_before = _doc(client, other_member)
+        jie_created = _submit(
+            client,
+            member,
+            [
+                {"op": "add", "target": "phrase", "after": {"text": "平台通过", "category": "价格", "source": "口播"}},
+                {"op": "add", "target": "ignore", "after": {"text": "平台驳回"}},
+                {"op": "add", "target": "phrase", "after": {"text": "平台批量甲", "category": "规格", "source": "口播"}},
+            ],
+        )
+        assert jie_created.status_code == 200, jie_created.text
+        jie_items = jie_created.json()["items"]
+        approve_id = next(item["id"] for item in jie_items if "平台通过" in item["summary"])
+        reject_id = next(item["id"] for item in jie_items if "平台驳回" in item["summary"])
+        batch_jie_id = next(item["id"] for item in jie_items if "平台批量甲" in item["summary"])
+
+        you_created = _submit(
+            client,
+            other_member,
+            [
+                {"op": "add", "target": "phrase", "after": {"text": "平台批量乙", "category": "品牌", "source": "口播"}},
+                {"op": "add", "target": "ignore", "after": {"text": "平台批量驳回"}},
+            ],
+        )
+        assert you_created.status_code == 200, you_created.text
+        you_items = you_created.json()["items"]
+        batch_you_id = next(item["id"] for item in you_items if "平台批量乙" in item["summary"])
+        batch_reject_id = next(item["id"] for item in you_items if "平台批量驳回" in item["summary"])
+
+        own = _submit(
+            client,
+            company_admin,
+            [{"op": "add", "target": "phrase", "after": {"text": "管理员自提", "category": "品牌", "source": "口播"}}],
+        )
+        assert own.status_code == 200, own.text
+        own_id = own.json()["items"][0]["id"]
+
+        queued = client.get("/v1/company-rules/submissions/pending", headers=platform)
+        assert queued.status_code == 200, queued.text
+        queued_ids = [item["id"] for item in queued.json()]
+        assert queued_ids == [approve_id, reject_id, batch_jie_id, batch_you_id, batch_reject_id, own_id]
+        names = {item["id"]: item["tenant_name"] for item in queued.json()}
+        assert names[approve_id] == "锦程商贸"
+        assert names[batch_you_id] == "优品优选"
+        company_pending = [item["id"] for item in client.get("/v1/company-rules/submissions/pending", headers=company_admin).json()]
+        assert batch_you_id not in company_pending
+        assert approve_id in company_pending
+        assert client.get("/v1/auth/me", headers=platform).json()["pending_rules"] == 6
+        assert client.get("/v1/auth/me", headers=company_admin).json()["pending_rules"] == 4
+        assert client.get("/v1/auth/me", headers=other_company).json()["pending_rules"] == 2
+        assert client.get("/v1/auth/me", headers=member).json()["pending_rules"] == 0
+
+        assert client.get("/v1/company-rules/submissions/pending", headers=member).status_code == 403
+        assert client.post(f"/v1/company-rules/submissions/{approve_id}/approve", headers=member, json={}).status_code == 403
+        assert client.post(
+            f"/v1/company-rules/submissions/{reject_id}/reject",
+            headers=member,
+            json={"remark": "员工不能驳"},
+        ).status_code == 403
+        assert client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=member,
+            json={"ids": [approve_id]},
+        ).status_code == 403
+        assert client.post(
+            "/v1/company-rules/submissions/batch-reject",
+            headers=member,
+            json={"ids": [reject_id], "remark": "员工不能驳"},
+        ).status_code == 403
+        cross = client.post(f"/v1/company-rules/submissions/{approve_id}/approve", headers=other_company, json={})
+        assert cross.status_code == 403
+        assert "本公司" in cross.json()["detail"]
+        cross_batch = client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=other_company,
+            json={"ids": [approve_id]},
+        )
+        assert cross_batch.status_code == 200, cross_batch.text
+        assert cross_batch.json()["succeeded"] == 0
+        assert cross_batch.json()["failed"] == 1
+        assert "本公司" in cross_batch.json()["results"][0]["detail"]
+
+        missing_reason = client.post(
+            "/v1/company-rules/submissions/batch-reject",
+            headers=platform,
+            json={"ids": [reject_id]},
+        )
+        assert missing_reason.status_code == 400
+        assert "原因" in missing_reason.json()["detail"]
+
+        passed = client.post(
+            f"/v1/company-rules/submissions/{approve_id}/approve",
+            headers=platform,
+            json={"remark": "总管通过"},
+        )
+        assert passed.status_code == 200, passed.text
+        assert passed.json()["status"] == "approved"
+        assert passed.json()["reviewer_name"] == "平台管理员"
+        assert passed.json()["review_comment"] == "总管通过"
+        jie_after = _doc(client, member)
+        assert "平台通过" in {item["text"] for item in jie_after["phrases"]}
+        assert "到手" in {item["text"] for item in jie_after["phrases"]}
+        assert jie_after["version"] == jie_before["version"] + 1
+        you_after_single = _doc(client, other_member)
+        assert "平台通过" not in {item["text"] for item in you_after_single["phrases"]}
+        assert "平台批量乙" not in {item["text"] for item in you_after_single["phrases"]}
+        assert you_after_single["version"] == you_before["version"]
+
+        rejected = client.post(
+            f"/v1/company-rules/submissions/{reject_id}/reject",
+            headers=platform,
+            json={"remark": "先不收"},
+        )
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["status"] == "rejected"
+        assert rejected.json()["review_comment"] == "先不收"
+        jie_rejected = _doc(client, member)
+        assert jie_rejected["ignore_phrases"] == []
+        assert jie_rejected["version"] == jie_after["version"]
+
+        own_denied = client.post(f"/v1/company-rules/submissions/{own_id}/approve", headers=company_admin, json={})
+        assert own_denied.status_code == 403
+        assert "自己" in own_denied.json()["detail"]
+
+        mixed = client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=platform,
+            json={"ids": [batch_jie_id, batch_you_id, approve_id, own_id, 999999]},
+        )
+        assert mixed.status_code == 200, mixed.text
+        assert mixed.json()["succeeded"] == 3
+        assert mixed.json()["failed"] == 2
+        mixed_by_id = {item["id"]: item for item in mixed.json()["results"]}
+        assert mixed_by_id[batch_jie_id]["ok"] is True
+        assert mixed_by_id[batch_you_id]["ok"] is True
+        assert mixed_by_id[batch_you_id]["submission"]["reviewer_name"] == "平台管理员"
+        assert mixed_by_id[own_id]["ok"] is True
+        assert mixed_by_id[own_id]["submission"]["reviewer_name"] == "平台管理员"
+        assert mixed_by_id[approve_id]["ok"] is False
+        assert "已经审过了" in mixed_by_id[approve_id]["detail"]
+        assert mixed_by_id[999999]["ok"] is False
+        assert "不存在" in mixed_by_id[999999]["detail"]
+        jie_batched = _doc(client, member)
+        jie_texts = {item["text"] for item in jie_batched["phrases"]}
+        assert "平台批量甲" in jie_texts
+        assert "管理员自提" in jie_texts
+        assert jie_batched["version"] == jie_rejected["version"] + 2
+
+        batch_rejected = client.post(
+            "/v1/company-rules/submissions/batch-reject",
+            headers=platform,
+            json={"ids": [batch_reject_id, batch_jie_id], "remark": "忽略词先不收"},
+        )
+        assert batch_rejected.status_code == 200, batch_rejected.text
+        assert batch_rejected.json()["succeeded"] == 1
+        assert batch_rejected.json()["failed"] == 1
+        reject_by_id = {item["id"]: item for item in batch_rejected.json()["results"]}
+        assert reject_by_id[batch_reject_id]["ok"] is True
+        assert reject_by_id[batch_reject_id]["submission"]["status"] == "rejected"
+        assert reject_by_id[batch_jie_id]["ok"] is False
+        you_final = _doc(client, other_member)
+        assert "平台批量乙" in {item["text"] for item in you_final["phrases"]}
+        assert you_final["ignore_phrases"] == []
+        assert you_final["version"] == you_before["version"] + 1
+        assert "平台批量甲" not in {item["text"] for item in you_final["phrases"]}
+        assert "管理员自提" not in {item["text"] for item in you_final["phrases"]}
+
+        left = [item["id"] for item in client.get("/v1/company-rules/submissions/pending", headers=platform).json()]
+        assert left == []
+        assert client.get("/v1/auth/me", headers=platform).json()["pending_rules"] == 0
+
+        shared = client.post(
+            "/v1/shared-rules",
+            headers=member,
+            json={"word": "共享旧词", "category": "价格"},
+        )
+        assert shared.status_code == 200, shared.text
+        shared_id = shared.json()["id"]
+        assert client.get("/v1/shared-rules/pending", headers=platform).status_code == 403
+        assert client.post(f"/v1/shared-rules/{shared_id}/approve", headers=platform, json={}).status_code == 403
+        assert client.post(
+            f"/v1/shared-rules/{shared_id}/reject",
+            headers=platform,
+            json={"remark": "不行"},
+        ).status_code == 403

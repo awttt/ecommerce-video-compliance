@@ -117,7 +117,7 @@ a = Analysis(
     hiddenimports=hidden,
     hookspath=[str(ROOT / "packaging" / "hooks")],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(ROOT / "packaging" / "hooks" / "rthook_windows_webview.py")],
     # 只排除 NumPy 自带的 tests 包。numpy.testing 是运行时工具，必须保留。
     # 其他第三方包里的 tests 没有逐个确认，这次不动。
     excludes=[

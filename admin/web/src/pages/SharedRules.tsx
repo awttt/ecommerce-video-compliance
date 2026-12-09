@@ -288,6 +288,7 @@ export function SharedRules() {
                             getCheckboxProps: (row) => ({ disabled: row.member_id === user.id }),
                           }}
                           columns={[
+                            ...(user.role === "platform_admin" ? [{ title: "公司", dataIndex: "tenant_name" }] : []),
                             { title: "提交人", dataIndex: "member_name" },
                             { title: "操作", dataIndex: "op_label", width: 72 },
                             { title: "内容", dataIndex: "summary" },
@@ -340,7 +341,6 @@ export function SharedRules() {
                   }}
                   onFinish={(values) => save.mutate(values)}
                 >
-                  <Typography.Paragraph type="secondary">版本 {current.version}。直接保存会立刻更新这张表，不经过审批。</Typography.Paragraph>
                   <Form.Item name="categories" label="启用类别">
                     <Checkbox.Group options={CATEGORIES} />
                   </Form.Item>
