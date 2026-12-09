@@ -327,3 +327,232 @@ def test_platform_admin_cannot_submit_company_rules(tmp_path, monkeypatch):
             [{"op": "add", "target": "phrase", "after": {"text": "平台词", "category": "价格", "source": "口播"}}],
         )
         assert response.status_code == 403
+
+
+def test_batch_review_company_rule_submissions(tmp_path, monkeypatch):
+    with _client(tmp_path, monkeypatch) as client:
+        member = _login(client, "zhang@jiecheng.com")
+        company_admin = _login(client, "li@jiecheng.com")
+        other_company = _login(client, "zhou@youpin.com")
+        platform = _login(client, "admin@yujing.local")
+
+        before = _doc(client, member)
+        version = before["version"]
+        created = _submit(
+            client,
+            member,
+            [
+                {"op": "add", "target": "phrase", "after": {"text": "批量甲", "category": "价格", "source": "口播"}},
+                {"op": "add", "target": "ignore", "after": {"text": "批量忽略"}},
+                {"op": "update", "target": "note", "before": {"text": before["note"]}, "after": {"text": "批量说明"}},
+            ],
+        )
+        assert created.status_code == 200, created.text
+        items = created.json()["items"]
+        phrase_id = next(item["id"] for item in items if item["target"] == "phrase")
+        ignore_id = next(item["id"] for item in items if item["target"] == "ignore")
+        note_id = next(item["id"] for item in items if item["target"] == "note")
+
+        own = _submit(
+            client,
+            company_admin,
+            [{"op": "add", "target": "phrase", "after": {"text": "管理员自提", "category": "品牌", "source": "口播"}}],
+        )
+        assert own.status_code == 200, own.text
+        own_id = own.json()["items"][0]["id"]
+
+        foreign = _submit(
+            client,
+            other_company,
+            [{"op": "add", "target": "phrase", "after": {"text": "外公司词", "category": "价格", "source": "口播"}}],
+        )
+        assert foreign.status_code == 200, foreign.text
+        foreign_id = foreign.json()["items"][0]["id"]
+
+        noted = client.post(
+            f"/v1/company-rules/submissions/{note_id}/approve",
+            headers=company_admin,
+            json={"remark": "单条"},
+        )
+        assert noted.status_code == 200, noted.text
+
+        denied_member = client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=member,
+            json={"ids": [phrase_id]},
+        )
+        assert denied_member.status_code == 403
+        denied_platform = client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=platform,
+            json={"ids": [phrase_id]},
+        )
+        assert denied_platform.status_code == 403
+        outsider_try = client.post(
+            "/v1/company-rules/submissions/batch-reject",
+            headers=other_company,
+            json={"ids": [phrase_id], "remark": "不行"},
+        )
+        assert outsider_try.status_code == 200, outsider_try.text
+        assert outsider_try.json()["succeeded"] == 0
+        assert outsider_try.json()["failed"] == 1
+        assert "本公司" in outsider_try.json()["results"][0]["detail"]
+        still_pending = {
+            item["id"] for item in client.get("/v1/company-rules/submissions/pending", headers=company_admin).json()
+        }
+        assert {phrase_id, ignore_id, own_id} <= still_pending
+
+        assert client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=company_admin,
+            json={"ids": []},
+        ).status_code == 400
+        bad_id = client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=company_admin,
+            json={"ids": [0]},
+        )
+        assert bad_id.status_code == 400
+        assert "编号" in bad_id.json()["detail"]
+        too_many = client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=company_admin,
+            json={"ids": list(range(1, 102))},
+        )
+        assert too_many.status_code == 400
+        assert "100" in too_many.json()["detail"]
+        missing_reason = client.post(
+            "/v1/company-rules/submissions/batch-reject",
+            headers=company_admin,
+            json={"ids": [ignore_id], "remark": "  "},
+        )
+        assert missing_reason.status_code == 400
+        assert "原因" in missing_reason.json()["detail"]
+        long_reason = client.post(
+            "/v1/company-rules/submissions/batch-reject",
+            headers=company_admin,
+            json={"ids": [ignore_id], "remark": "长" * 201},
+        )
+        assert long_reason.status_code == 400
+        assert "200" in long_reason.json()["detail"]
+        assert {phrase_id, ignore_id, own_id} <= {
+            item["id"] for item in client.get("/v1/company-rules/submissions/pending", headers=company_admin).json()
+        }
+
+        mixed = client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=company_admin,
+            json={"ids": [phrase_id, note_id, own_id, foreign_id, 999999, phrase_id], "remark": "可以"},
+        )
+        assert mixed.status_code == 200, mixed.text
+        body = mixed.json()
+        assert body["succeeded"] == 1
+        assert body["failed"] == 4
+        assert [item["id"] for item in body["results"]] == [phrase_id, note_id, own_id, foreign_id, 999999]
+        by_id = {item["id"]: item for item in body["results"]}
+        assert by_id[phrase_id]["ok"] is True
+        assert by_id[phrase_id]["detail"] == ""
+        assert by_id[phrase_id]["submission"]["status"] == "approved"
+        assert by_id[phrase_id]["submission"]["review_comment"] == "可以"
+        assert by_id[note_id]["ok"] is False and "已经审过了" in by_id[note_id]["detail"]
+        assert by_id[own_id]["ok"] is False and "自己" in by_id[own_id]["detail"]
+        assert by_id[foreign_id]["ok"] is False and "本公司" in by_id[foreign_id]["detail"]
+        assert by_id[999999]["ok"] is False and "不存在" in by_id[999999]["detail"]
+        assert by_id[999999]["submission"] is None
+
+        approved = _doc(client, member)
+        texts = {item["text"] for item in approved["phrases"]}
+        assert "批量甲" in texts
+        assert "管理员自提" not in texts
+        assert "到手" in texts
+        assert approved["note"] == "批量说明"
+        assert approved["ignore_phrases"] == []
+        assert approved["version"] == version + 2
+        outsider = _doc(client, other_company)
+        assert "批量甲" not in {item["text"] for item in outsider["phrases"]}
+        assert "外公司词" not in {item["text"] for item in outsider["phrases"]}
+
+        rejected = client.post(
+            "/v1/company-rules/submissions/batch-reject",
+            headers=company_admin,
+            json={"ids": [ignore_id, 999999, own_id], "remark": "先不收"},
+        )
+        assert rejected.status_code == 200, rejected.text
+        reject_body = rejected.json()
+        assert reject_body["succeeded"] == 1
+        assert reject_body["failed"] == 2
+        ignored = next(item for item in reject_body["results"] if item["id"] == ignore_id)
+        assert ignored["ok"] is True
+        assert ignored["submission"]["status"] == "rejected"
+        assert ignored["submission"]["review_comment"] == "先不收"
+        assert _doc(client, member)["ignore_phrases"] == []
+        pending_left = [item["id"] for item in client.get("/v1/company-rules/submissions/pending", headers=company_admin).json()]
+        assert own_id in pending_left
+        assert ignore_id not in pending_left
+        assert phrase_id not in pending_left
+
+        current = _doc(client, member)
+        target = _phrase(current, "到手")
+        follow = _submit(
+            client,
+            member,
+            [
+                {
+                    "op": "update",
+                    "target": "phrase",
+                    "item_id": target["id"],
+                    "before": {"text": "到手", "category": "价格", "source": "口播"},
+                    "after": {"text": "到手价", "category": "价格", "source": "口播"},
+                },
+                {"op": "add", "target": "phrase", "after": {"text": "批量乙", "category": "规格", "source": "口播"}},
+            ],
+        )
+        assert follow.status_code == 200, follow.text
+        stale_id = next(item["id"] for item in follow.json()["items"] if item["op"] == "update")
+        extra_id = next(item["id"] for item in follow.json()["items"] if item["op"] == "add")
+        replaced = [
+            {"text": item["text"], "category": item["category"], "source": item["source"]}
+            for item in current["phrases"]
+        ]
+        for item in replaced:
+            if item["text"] == "到手" and item["source"] == "口播" and item["category"] == "价格":
+                item["text"] = "活动到手"
+        edited = client.put(
+            "/v1/company-rules",
+            headers=company_admin,
+            json={
+                "categories": current["categories"],
+                "phrases": replaced,
+                "ignore_phrases": [],
+                "note": current["note"],
+            },
+        )
+        assert edited.status_code == 200, edited.text
+        partial = client.post(
+            "/v1/company-rules/submissions/batch-approve",
+            headers=company_admin,
+            json={"ids": [stale_id, extra_id]},
+        )
+        assert partial.status_code == 200, partial.text
+        assert partial.json()["succeeded"] == 1
+        assert partial.json()["failed"] == 1
+        assert partial.json()["results"][0]["ok"] is False
+        assert "已经变了" in partial.json()["results"][0]["detail"]
+        assert partial.json()["results"][1]["ok"] is True
+        latest = _doc(client, member)
+        latest_texts = {item["text"] for item in latest["phrases"]}
+        assert "活动到手" in latest_texts
+        assert "批量乙" in latest_texts
+        assert "到手价" not in latest_texts
+        pending_after = [item["id"] for item in client.get("/v1/company-rules/submissions/pending", headers=company_admin).json()]
+        assert stale_id in pending_after
+        assert extra_id not in pending_after
+
+        from admin_app.db import session
+        from admin_app.models import AuditLog
+
+        db = session()
+        actions = [row.action for row in db.query(AuditLog).all()]
+        db.close()
+        assert actions.count("company_rule.approve") == 3
+        assert actions.count("company_rule.reject") == 1
