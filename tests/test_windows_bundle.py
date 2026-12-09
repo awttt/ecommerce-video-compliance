@@ -52,3 +52,12 @@ def test_packaging_drops_os_dlls_and_ci_starts_the_installed_exe():
     assert workflow.count("check_windows_runtime.ps1") == 2
     assert 'Join-Path $env:LOCALAPPDATA "Programs\\VideoCompliance\\VideoCompliance.exe"' in workflow
     assert 'dist\\VideoCompliance\\VideoCompliance.exe' not in workflow
+    assert "rthook_windows_webview.py" in spec
+    assert "--check-webview" in workflow
+    runtime = (ROOT / "scripts" / "check_windows_runtime.ps1").read_text(encoding="utf-8")
+    assert "Python.Runtime.dll" in runtime
+    assert "ClrLoader.dll" in runtime
+    assert 'loadFromRemoteSources\\s+enabled="true"' in runtime
+    build = (ROOT / "scripts" / "build_windows.ps1").read_text(encoding="utf-8")
+    assert "VideoCompliance.exe.config" in build
+    assert "VideoCompliance.exe.config" in installer

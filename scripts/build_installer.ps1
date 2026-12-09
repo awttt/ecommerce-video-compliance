@@ -69,6 +69,9 @@ if (-not (Test-Path (Join-Path $dist "ffmpeg.exe")) -or -not (Test-Path (Join-Pa
     Copy-Item $ffmpeg.FullName, $ffprobe -Destination $dist
 }
 
+# .NET 要在 exe 旁边看到这个配置，下载来的安装包才能加载 pythonnet。
+Copy-Item (Join-Path $Root "packaging\VideoCompliance.exe.config") (Join-Path $dist "VideoCompliance.exe.config") -Force
+
 # 系统 API 集和 ucrtbase 不能进安装包，否则别的 Windows 上加载不到 python312.dll。
 & (Join-Path $PSScriptRoot "check_windows_runtime.ps1") -AppDir $dist
 

@@ -92,7 +92,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-window", action="store_true", help="只启动本地服务，不打开桌面窗口")
     parser.add_argument("--browser", action="store_true", help="用系统浏览器打开")
     parser.add_argument("--no-console", action="store_true", help="不启动嵌入的管理控制台")
+    parser.add_argument("--check-webview", action="store_true", help="只检查 Windows 桌面窗口依赖，不打开窗口")
     return parser
+
+
+def check_webview() -> None:
+    """导入 WinForms 后端。打包后的启动崩溃就发生在这一步。"""
+    if sys.platform != "win32":
+        print("webview check skipped")
+        return
+    from app.core.windows_webview import prepare_windows_webview
+
+    prepare_windows_webview()
+    import webview.platforms.winforms  # noqa: F401
+
+    print("webview ok")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -101,6 +115,13 @@ def main(argv: list[str] | None = None) -> None:
     load_project_dotenv()
     _configure_loop()
     args = build_parser().parse_args(argv)
+    if args.check_webview:
+        try:
+            check_webview()
+        except Exception as exc:
+            print(f"webview check failed: {exc}")
+            raise SystemExit(1) from exc
+        return
     if args.host not in {"127.0.0.1", "localhost"}:
         raise SystemExit("只监听本机地址 127.0.0.1")
     console_server = None
@@ -127,6 +148,9 @@ def main(argv: list[str] | None = None) -> None:
             thread.join()
             return
         try:
+            from app.core.windows_webview import prepare_windows_webview
+
+            prepare_windows_webview()
             import webview
         except ImportError:
             print("未安装 pywebview，已改为只启动本地服务。用浏览器打开上面的地址即可。")
