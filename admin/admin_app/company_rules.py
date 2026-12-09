@@ -46,6 +46,11 @@ def _require_review(actor: Member) -> None:
         raise DomainError(403, "没有权限")
 
 
+def _reviews_all_companies(actor: Member) -> bool:
+    """总管理员不归属公司，审批范围是全部公司的提交。"""
+    return actor.role == "platform_admin"
+
+
 def _company(actor: Member, tenant_id: int | None, *, write: bool) -> int:
     if actor.role == "platform_admin":
         if tenant_id is None:
@@ -783,31 +788,23 @@ def list_own_submissions(db: Session, actor: Member) -> list[CompanyRuleSubmissi
 
 def list_pending_submissions(db: Session, actor: Member) -> list[CompanyRuleSubmission]:
     _require_review(actor)
-    if actor.tenant_id is None:
-        raise DomainError(403, "没有权限")
-    return (
-        db.query(CompanyRuleSubmission)
-        .filter(
-            CompanyRuleSubmission.status == "pending",
-            CompanyRuleSubmission.tenant_id == actor.tenant_id,
-        )
-        .order_by(CompanyRuleSubmission.id)
-        .limit(100)
-        .all()
-    )
+    query = db.query(CompanyRuleSubmission).filter(CompanyRuleSubmission.status == "pending")
+    if not _reviews_all_companies(actor):
+        if actor.tenant_id is None:
+            raise DomainError(403, "没有权限")
+        query = query.filter(CompanyRuleSubmission.tenant_id == actor.tenant_id)
+    return query.order_by(CompanyRuleSubmission.id).limit(100).all()
 
 
 def pending_company_rules(db: Session, actor: Member) -> int:
-    if actor.role != "tenant_admin" or actor.tenant_id is None:
+    if not has_perm(actor.role, "shared_rule.review"):
         return 0
-    return (
-        db.query(CompanyRuleSubmission)
-        .filter(
-            CompanyRuleSubmission.status == "pending",
-            CompanyRuleSubmission.tenant_id == actor.tenant_id,
-        )
-        .count()
-    )
+    query = db.query(CompanyRuleSubmission).filter(CompanyRuleSubmission.status == "pending")
+    if not _reviews_all_companies(actor):
+        if actor.tenant_id is None:
+            return 0
+        query = query.filter(CompanyRuleSubmission.tenant_id == actor.tenant_id)
+    return query.count()
 
 
 def _pending(db: Session, actor: Member, submission_id: int) -> CompanyRuleSubmission:
@@ -817,7 +814,7 @@ def _pending(db: Session, actor: Member, submission_id: int) -> CompanyRuleSubmi
         raise DomainError(404, "提交不存在")
     if row.status != "pending":
         raise DomainError(400, "这条已经审过了")
-    if actor.tenant_id is None or row.tenant_id != actor.tenant_id:
+    if not _reviews_all_companies(actor) and (actor.tenant_id is None or row.tenant_id != actor.tenant_id):
         raise DomainError(403, "只能审批本公司提交的规则")
     if row.member_id == actor.id:
         raise DomainError(403, "不能审批自己提交的规则")
@@ -930,12 +927,13 @@ def batch_review_company_rules(
     """按单条通过或驳回逐条处理。没有审核权限时整单拒绝。
 
     某一条不存在、已经审过、不是本公司或是自己提交的，记入失败，不影响已经完成的其他条。
+    总管理员可以审任意公司的提交，仍然不能审自己提交的。
     驳回原因和单条一样必填；原因没填或超长时整单不改。
     """
     if action not in ("approve", "reject"):
         raise DomainError(400, "审核动作不正确")
     _require_review(actor)
-    if actor.tenant_id is None:
+    if not _reviews_all_companies(actor) and actor.tenant_id is None:
         raise DomainError(403, "没有权限")
     note = (comment or "").strip()
     if action == "reject" and not note:

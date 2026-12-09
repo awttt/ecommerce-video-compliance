@@ -87,6 +87,8 @@ def test_login_uses_relay_and_marks_super_admin(tmp_path, monkeypatch):
         assert payload["user"]["email"] == SUPER_ADMIN_EMAIL
         assert payload["user"]["name"] == "总管理员"
         assert payload["user"]["tenant_id"] is None
+        assert "shared_rule.review" in payload["user"]["permissions"]
+        assert "shared_rule.submit" not in payload["user"]["permissions"]
         assert "upstream-access" not in ok.text
         assert "upstream-refresh" not in ok.text
         assert seen["url"] == "https://token4u.cc/api/v1/auth/login"
