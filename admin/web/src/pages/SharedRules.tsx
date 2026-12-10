@@ -376,9 +376,11 @@ export function SharedRules() {
       <Modal title="驳回" open={rejectId !== null} onCancel={() => setRejectId(null)} footer={null} destroyOnClose>
         <Form
           layout="vertical"
-          onFinish={(values: { remark: string }) => rejectId && review.mutate({ id: rejectId, action: "reject", remark: values.remark })}
+          onFinish={(values: { remark?: string }) =>
+            rejectId && review.mutate({ id: rejectId, action: "reject", remark: values.remark ?? "" })
+          }
         >
-          <Form.Item name="remark" label="原因" rules={[{ required: true, message: "请填写驳回原因" }]}>
+          <Form.Item name="remark" label="原因">
             <Input.TextArea rows={3} maxLength={200} />
           </Form.Item>
           <Button danger type="primary" htmlType="submit" loading={review.isPending}>
@@ -389,10 +391,12 @@ export function SharedRules() {
       <Modal title="批量驳回" open={batchRejectOpen} onCancel={() => setBatchRejectOpen(false)} footer={null} destroyOnClose>
         <Form
           layout="vertical"
-          onFinish={(values: { remark: string }) => batch.mutate({ action: "reject", ids: selected, remark: values.remark })}
+          onFinish={(values: { remark?: string }) =>
+            batch.mutate({ action: "reject", ids: selected, remark: values.remark ?? "" })
+          }
         >
           <Typography.Paragraph>{batchConfirmText("reject", selected.length)}</Typography.Paragraph>
-          <Form.Item name="remark" label="原因" rules={[{ required: true, message: "请填写驳回原因" }]}>
+          <Form.Item name="remark" label="原因">
             <Input.TextArea rows={3} maxLength={200} />
           </Form.Item>
           <Button danger type="primary" htmlType="submit" loading={batch.isPending} disabled={!selected.length}>

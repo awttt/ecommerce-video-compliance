@@ -40,6 +40,31 @@ export function canonicalCategory(category: string): string {
   return CATEGORY_ALIASES[text] ?? CATEGORY_ALIASES[text.toLowerCase()] ?? text;
 }
 
+export interface CategoryCount {
+  category: string;
+  count: number;
+}
+
+/** 按类别计数。预设类别在前，其余按名称排在后面。没有命中的类别不出现。 */
+export function categoryCounts<T extends Categorized>(items: readonly T[]): CategoryCount[] {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const category = canonicalCategory(item.类别);
+    if (!category) continue;
+    counts.set(category, (counts.get(category) ?? 0) + 1);
+  }
+  const ordered: CategoryCount[] = [];
+  for (const category of PROBLEM_CATEGORIES) {
+    const count = counts.get(category);
+    if (!count) continue;
+    ordered.push({ category, count });
+    counts.delete(category);
+  }
+  const rest = [...counts.entries()].sort((left, right) => left[0].localeCompare(right[0], "zh"));
+  for (const [category, count] of rest) ordered.push({ category, count });
+  return ordered;
+}
+
 export function filterFindings<T extends Categorized>(items: readonly T[], category: string): readonly T[] {
   if (!category || category === FILTER_ALL) return items;
   const wanted = canonicalCategory(category);
@@ -123,6 +148,26 @@ export function findingsEmptyText(running: boolean, filter: string): string {
   if (running) return "识别进行中，命中会陆续出现";
   if (filter && filter !== FILTER_ALL) return `没有「${filter}」类问题`;
   return "没有发现画面或口播中的价格、规格、品牌或夸大宣传";
+}
+
+export const SPEECH_SOURCE = "口播";
+
+export function splitFindingsBySource<T extends { 来源: string }>(items: readonly T[]): { speech: T[]; picture: T[] } {
+  const speech: T[] = [];
+  const picture: T[] = [];
+  for (const item of items) {
+    if (item.来源 === SPEECH_SOURCE) speech.push(item);
+    else picture.push(item);
+  }
+  return { speech, picture };
+}
+
+/** 卡片上的时间。只改展示，不改导出里的时间点。 */
+export function displayTimeRange(timeRange: string): string {
+  const text = timeRange.trim();
+  const splitAt = text.indexOf("-");
+  if (splitAt <= 0 || splitAt >= text.length - 1) return text;
+  return `${text.slice(0, splitAt).trim()} - ${text.slice(splitAt + 1).trim()}`;
 }
 
 export function lastMatchingRow<T extends { getAttribute(name: string): string | null }>(

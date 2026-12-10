@@ -147,15 +147,10 @@ def test_defaults_submit_review_and_direct_edit(tmp_path, monkeypatch):
         assert "全网最低" not in {item["text"] for item in outsider["phrases"]}
         assert "到手" in {item["text"] for item in outsider["phrases"]}
 
-        missing = client.post(f"/v1/company-rules/submissions/{ignore_id}/reject", headers=company_admin, json={})
-        assert missing.status_code == 400
-        denied = client.post(
-            f"/v1/company-rules/submissions/{ignore_id}/reject",
-            headers=company_admin,
-            json={"remark": "先不收"},
-        )
+        denied = client.post(f"/v1/company-rules/submissions/{ignore_id}/reject", headers=company_admin, json={})
         assert denied.status_code == 200, denied.text
-        assert denied.json()["review_comment"] == "先不收"
+        assert denied.json()["status"] == "rejected"
+        assert denied.json()["review_comment"] == ""
         kept = _doc(client, member)
         assert kept["ignore_phrases"] == []
         assert "到手" in {item["text"] for item in kept["phrases"]}
@@ -415,13 +410,21 @@ def test_batch_review_company_rule_submissions(tmp_path, monkeypatch):
         )
         assert too_many.status_code == 400
         assert "100" in too_many.json()["detail"]
-        missing_reason = client.post(
+        blank = _submit(
+            client,
+            member,
+            [{"op": "add", "target": "phrase", "after": {"text": "空白驳回", "category": "价格", "source": "口播"}}],
+        )
+        assert blank.status_code == 200, blank.text
+        blank_id = blank.json()["items"][0]["id"]
+        blank_reject = client.post(
             "/v1/company-rules/submissions/batch-reject",
             headers=company_admin,
-            json={"ids": [ignore_id], "remark": "  "},
+            json={"ids": [blank_id], "remark": "  "},
         )
-        assert missing_reason.status_code == 400
-        assert "原因" in missing_reason.json()["detail"]
+        assert blank_reject.status_code == 200, blank_reject.text
+        assert blank_reject.json()["succeeded"] == 1
+        assert blank_reject.json()["results"][0]["submission"]["review_comment"] == ""
         long_reason = client.post(
             "/v1/company-rules/submissions/batch-reject",
             headers=company_admin,
@@ -549,7 +552,7 @@ def test_batch_review_company_rule_submissions(tmp_path, monkeypatch):
         actions = [row.action for row in db.query(AuditLog).all()]
         db.close()
         assert actions.count("company_rule.approve") == 3
-        assert actions.count("company_rule.reject") == 1
+        assert actions.count("company_rule.reject") == 2
 
 
 def test_platform_admin_reviews_company_rule_submissions(tmp_path, monkeypatch):
@@ -683,14 +686,6 @@ def test_platform_admin_reviews_company_rule_submissions(tmp_path, monkeypatch):
         assert cross_batch.json()["succeeded"] == 0
         assert cross_batch.json()["failed"] == 1
         assert "本公司" in cross_batch.json()["results"][0]["detail"]
-
-        missing_reason = client.post(
-            "/v1/company-rules/submissions/batch-reject",
-            headers=platform,
-            json={"ids": [reject_id]},
-        )
-        assert missing_reason.status_code == 400
-        assert "原因" in missing_reason.json()["detail"]
 
         passed = client.post(
             f"/v1/company-rules/submissions/{approve_id}/approve",

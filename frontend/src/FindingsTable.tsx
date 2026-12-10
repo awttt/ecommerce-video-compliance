@@ -1,29 +1,18 @@
-import { Segmented, Table, Tooltip } from "antd";
-import type { ColumnsType } from "antd/es/table";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 
 import {
-  applyPageChange,
-  CATEGORY_FILTERS,
-  clampPage,
-  DEFAULT_PAGE_SIZE,
   FILTER_ALL,
+  SPEECH_SOURCE,
+  canonicalCategory,
+  categoryCounts,
+  displayTimeRange,
   filterFindings,
   findingKey,
   findingsEmptyText,
   lastMatchingRow,
-  locateFinding,
-  PAGE_SIZE_OPTIONS,
-  selectCategory,
+  splitFindingsBySource,
 } from "./findingsView";
-import type { Finding } from "./types";
-
-const CATEGORY_PILL: Record<string, string> = {
-  价格: "pill--price",
-  规格: "pill--spec",
-  品牌: "pill--brand",
-  夸大宣传: "pill--hype",
-};
+import { CATEGORY_COLOR, type Finding } from "./types";
 
 export interface FindingsTableHandle {
   reveal: (finding: Finding) => void;
@@ -37,71 +26,124 @@ interface FindingsTableProps {
   onOpen: (finding: Finding) => void;
 }
 
-const columns: ColumnsType<Finding> = [
-  { title: "时间点", dataIndex: "时间点", width: 130 },
-  {
-    title: "类别",
-    dataIndex: "类别",
-    width: 80,
-    render: (value: string) => <span className={`pill ${CATEGORY_PILL[value] ?? "pill--neutral"}`}>{value}</span>,
-  },
-  {
-    title: "来源",
-    dataIndex: "来源",
-    width: 80,
-    render: (value: string) => <span className={`pill ${value === "口播" ? "pill--speech" : "pill--neutral"}`}>{value || "画面"}</span>,
-  },
-  { title: "原文", dataIndex: "原文", width: 160 },
-  { title: "位置", dataIndex: "位置", width: 180 },
-  {
-    title: "置信度",
-    dataIndex: "置信度",
-    width: 90,
-    render: (value: string) => <span className={`pill ${value === "确定" ? "pill--confirmed" : "pill--pending"}`}>{value}</span>,
-  },
-  {
-    title: "判定理由",
-    dataIndex: "判定理由",
-    ellipsis: { showTitle: false },
-    render: (value: string) => (
-      <Tooltip title={value}>
-        <span>{value}</span>
-      </Tooltip>
-    ),
-  },
-  { title: "备注", dataIndex: "备注", width: 160, ellipsis: true },
-];
+function columnEmptyText(running: boolean, kind: "speech" | "picture"): string {
+  if (running) return findingsEmptyText(true, "");
+  return kind === "speech" ? "没有口播命中" : "没有画面文字";
+}
+
+function FindingCard({
+  finding,
+  active,
+  onOpen,
+}: {
+  finding: Finding;
+  active: boolean;
+  onOpen: (finding: Finding) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={active ? "finding-card finding-card-active" : "finding-card"}
+      data-row-key={findingKey(finding)}
+      onClick={() => onOpen(finding)}
+    >
+      <span className="finding-card-time">{displayTimeRange(finding.时间点)}</span>
+      <span className="finding-card-text">{finding.原文 || "—"}</span>
+    </button>
+  );
+}
+
+function FindingColumn({
+  title,
+  kind,
+  findings,
+  filter,
+  running,
+  activeKey,
+  onOpen,
+  onFilter,
+}: {
+  title: string;
+  kind: "speech" | "picture";
+  findings: readonly Finding[];
+  filter: string;
+  running: boolean;
+  activeKey: string;
+  onOpen: (finding: Finding) => void;
+  onFilter: (category: string) => void;
+}) {
+  const visible = filterFindings(findings, filter);
+  const tags = categoryCounts(findings);
+  return (
+    <section className="findings-column" aria-label={title}>
+      <div className="findings-column-head">
+        <h3 className="findings-column-title">{title}</h3>
+        {tags.length > 0 ? (
+          <div className="findings-filters">
+            {tags.map((tag) => {
+              const selected = canonicalCategory(filter) === tag.category;
+              return (
+                <button
+                  key={tag.category}
+                  type="button"
+                  className={selected ? "finding-filter is-active" : "finding-filter"}
+                  aria-pressed={selected}
+                  onClick={() => onFilter(selected ? FILTER_ALL : tag.category)}
+                >
+                  <i style={{ background: CATEGORY_COLOR[tag.category] || "#8b968f" }} />
+                  {tag.category}
+                  <span className="finding-filter-count">{tag.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+      {visible.length === 0 ? (
+        <div className="findings-empty">
+          {filter !== FILTER_ALL ? findingsEmptyText(false, filter) : columnEmptyText(running, kind)}
+        </div>
+      ) : (
+        <div className="findings-column-list">
+          {visible.map((finding) => (
+            <FindingCard
+              key={findingKey(finding)}
+              finding={finding}
+              active={findingKey(finding) === activeKey}
+              onOpen={onOpen}
+            />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
 
 export const FindingsTable = forwardRef<FindingsTableHandle, FindingsTableProps>(function FindingsTable(
   { jobId, findings, running, activeKey, onOpen },
   ref,
 ) {
-  const [categoryFilter, setCategoryFilter] = useState(FILTER_ALL);
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [trackedJobId, setTrackedJobId] = useState(jobId);
   const [scrollRequest, setScrollRequest] = useState<{ key: string; nonce: number } | null>(null);
-  const tableRef = useRef<HTMLDivElement>(null);
+  const [speechFilter, setSpeechFilter] = useState(FILTER_ALL);
+  const [pictureFilter, setPictureFilter] = useState(FILTER_ALL);
+  const boardRef = useRef<HTMLDivElement>(null);
   const scrollNonce = useRef(0);
+  const { speech, picture } = splitFindingsBySource(findings);
 
-  const jobChanged = trackedJobId !== jobId;
-  const activeFilter = jobChanged ? FILTER_ALL : categoryFilter;
-  const requestedPage = jobChanged ? 1 : page;
-  const visibleFindings = filterFindings(findings, activeFilter);
-  const safePage = clampPage(requestedPage, visibleFindings.length, pageSize);
-  if (jobChanged) {
+  if (trackedJobId !== jobId) {
     setTrackedJobId(jobId);
-    if (categoryFilter !== FILTER_ALL) setCategoryFilter(FILTER_ALL);
     if (scrollRequest !== null) setScrollRequest(null);
+    if (speechFilter !== FILTER_ALL) setSpeechFilter(FILTER_ALL);
+    if (pictureFilter !== FILTER_ALL) setPictureFilter(FILTER_ALL);
   }
-  if (safePage !== page) setPage(safePage);
 
   useEffect(() => {
     if (!scrollRequest) return undefined;
     let cancelled = false;
     const run = () => {
-      if (cancelled || !tableRef.current) return;
-      const row = lastMatchingRow(tableRef.current.querySelectorAll("tr[data-row-key]"), scrollRequest.key);
+      if (cancelled || !boardRef.current) return;
+      const row = lastMatchingRow(boardRef.current.querySelectorAll("[data-row-key]"), scrollRequest.key);
       row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     };
     run();
@@ -112,69 +154,49 @@ export const FindingsTable = forwardRef<FindingsTableHandle, FindingsTableProps>
     };
   }, [scrollRequest]);
 
-  const snapshot = useRef({ findings, filter: activeFilter, pageSize, onOpen });
-  snapshot.current = { findings, filter: activeFilter, pageSize, onOpen };
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = onOpen;
 
   useImperativeHandle(
     ref,
     () => ({
       reveal(finding: Finding) {
-        const current = snapshot.current;
-        const located = locateFinding(current.findings, finding, current.filter, current.pageSize);
-        if (located.clearedFilter) setCategoryFilter(located.filter);
-        setPage(located.page);
+        const speechHit = finding.来源 === SPEECH_SOURCE;
+        const current = speechHit ? speechFilter : pictureFilter;
+        if (current !== FILTER_ALL && canonicalCategory(current) !== canonicalCategory(finding.类别)) {
+          if (speechHit) setSpeechFilter(FILTER_ALL);
+          else setPictureFilter(FILTER_ALL);
+        }
         scrollNonce.current += 1;
         setScrollRequest({ key: findingKey(finding), nonce: scrollNonce.current });
-        current.onOpen(finding);
+        onOpenRef.current(finding);
       },
     }),
-    [],
+    [pictureFilter, speechFilter],
   );
 
   return (
-    <>
-      <div className="findings-toolbar" role="group" aria-label="按问题类别筛选">
-        <span className="findings-filter-label">问题类别</span>
-        <Segmented
-          value={activeFilter}
-          options={CATEGORY_FILTERS.map((item) => ({ label: item, value: item }))}
-          onChange={(value) => {
-            const next = selectCategory(String(value));
-            setCategoryFilter(next.filter);
-            setPage(next.page);
-          }}
-        />
-      </div>
-      <div className="findings-table" ref={tableRef}>
-        <Table
-          size="small"
-          rowKey={(record) => findingKey(record)}
-          columns={columns}
-          dataSource={visibleFindings as Finding[]}
-          pagination={
-            visibleFindings.length === 0
-              ? false
-              : {
-                  // pageSize 放在 state 里。写死后选择器改条数不会进入下一次渲染。
-                  current: safePage,
-                  pageSize,
-                  total: visibleFindings.length,
-                  showSizeChanger: true,
-                  pageSizeOptions: PAGE_SIZE_OPTIONS.map(String),
-                  hideOnSinglePage: false,
-                  showTotal: (total) => `共 ${total} 条`,
-                  onChange: (nextPage, nextSize) => {
-                    const next = applyPageChange(nextPage, nextSize, visibleFindings.length);
-                    setPage(next.page);
-                    setPageSize(next.pageSize);
-                  },
-                }
-          }
-          rowClassName={(record) => (findingKey(record) === activeKey ? "click-row finding-row-active" : "click-row")}
-          onRow={(record) => ({ onClick: () => onOpen(record) })}
-          locale={{ emptyText: findingsEmptyText(running, activeFilter) }}
-        />
-      </div>
-    </>
+    <div className="findings-board" ref={boardRef}>
+      <FindingColumn
+        title="口播原文"
+        kind="speech"
+        findings={speech}
+        filter={speechFilter}
+        running={running}
+        activeKey={activeKey}
+        onOpen={onOpen}
+        onFilter={setSpeechFilter}
+      />
+      <FindingColumn
+        title="画面文字"
+        kind="picture"
+        findings={picture}
+        filter={pictureFilter}
+        running={running}
+        activeKey={activeKey}
+        onOpen={onOpen}
+        onFilter={setPictureFilter}
+      />
+    </div>
   );
 });

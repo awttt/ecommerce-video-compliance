@@ -4,10 +4,13 @@ import test from "node:test";
 import {
   applyPageChange,
   FILTER_ALL,
+  categoryCounts,
+  displayTimeRange,
   filterFindings,
   findingsEmptyText,
   lastMatchingRow,
   locateFinding,
+  splitFindingsBySource,
   pageCount,
   pageSlice,
   selectCategory,
@@ -95,6 +98,13 @@ test("category filter keeps only that category and starts at page 1", () => {
   assert.equal(filterFindings(items, FILTER_ALL).length, items.length);
   assert.equal(findingsEmptyText(false, "规格"), "没有「规格」类问题");
   assert.equal(selectCategory("不存在").filter, FILTER_ALL);
+  assert.deepEqual(categoryCounts(items), [
+    { category: "价格", count: 11 },
+    { category: "规格", count: 1 },
+    { category: "品牌", count: 1 },
+    { category: "夸大宣传", count: 1 },
+    { category: "解析失败", count: 1 },
+  ]);
 });
 
 test("marker click opens the page that contains the row", () => {
@@ -132,6 +142,21 @@ test("missing row does not clear the filter", () => {
   assert.equal(located.index, -1);
   assert.equal(located.clearedFilter, false);
   assert.equal(located.filter, "价格");
+});
+
+test("results split into speech on the left and picture text on the right", () => {
+  const items = [
+    { 来源: "口播", 原文: "全网第一" },
+    { 来源: "画面", 原文: "9.9元" },
+    { 来源: "", 原文: "未标来源" },
+    { 来源: "口播", 原文: "五折" },
+  ];
+  const split = splitFindingsBySource(items);
+  assert.deepEqual(split.speech.map((item) => item.原文), ["全网第一", "五折"]);
+  assert.deepEqual(split.picture.map((item) => item.原文), ["9.9元", "未标来源"]);
+  assert.equal(displayTimeRange("00:12-00:15"), "00:12 - 00:15");
+  assert.equal(displayTimeRange("00:00.50-00:00.53"), "00:00.50 - 00:00.53");
+  assert.equal(displayTimeRange("00:12"), "00:12");
 });
 
 test("scroll target prefers the later row when the key is repeated", () => {

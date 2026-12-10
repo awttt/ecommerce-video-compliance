@@ -158,6 +158,16 @@ body {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
 }
 
+.header-actions {
+  position: absolute;
+  top: 50%;
+  right: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transform: translateY(-50%);
+}
+
 /* ---------- 页面容器与卡片 ---------- */
 
 .page {
@@ -214,6 +224,13 @@ body {
   border-right: 1px solid var(--line-soft);
 }
 
+.upload-drawer .workspace-upload {
+  flex: none;
+  width: auto;
+  padding: 0;
+  border-right: 0;
+}
+
 .workspace-preview {
   position: relative;
   flex: 1 1 auto;
@@ -249,8 +266,16 @@ body {
 }
 
 .workspace-results {
+  padding: 16px 16px 14px;
+}
+
+.workspace-top + .workspace-results {
   border-top: 1px solid var(--line-soft);
-  padding: 12px 16px 14px;
+}
+
+.results-status {
+  margin-top: 0;
+  margin-bottom: 12px;
 }
 
 .workspace-upload .ant-upload-drag {
@@ -344,8 +369,8 @@ body {
   margin-right: calc(var(--pip-w) + var(--pip-gap));
 }
 
-.page.has-video-pip .findings-table {
-  overflow-x: auto;
+.page.has-video-pip .findings-board {
+  min-width: 0;
 }
 
 .video-pip .video-shell {
@@ -1240,41 +1265,143 @@ body {
   text-align: center;
 }
 
-.findings-toolbar {
+.findings-board {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+
+.findings-column {
+  min-width: 0;
+  padding: 10px;
+  border-radius: 12px;
+  background: #f4f7fb;
+}
+
+.findings-column-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 2px 4px 10px;
+  min-height: 22px;
+}
+
+.findings-column-title {
+  flex: 0 0 auto;
+  margin: 0;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 22px;
+}
+
+.findings-filters {
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.finding-filter {
+  display: inline-flex;
   align-items: center;
-  gap: 10px 12px;
-  margin: 2px 0 12px;
-}
-
-.findings-filter-label {
+  gap: 4px;
+  height: 22px;
+  margin: 0;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--surface);
   color: var(--ink-2);
+  font: inherit;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
 }
 
-.findings-table tr {
+.finding-filter i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.finding-filter-count {
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.finding-filter:hover {
+  border-color: var(--line);
+}
+
+.finding-filter.is-active {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--ink);
+}
+
+.findings-column-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc(100vh - 188px);
+  overflow: auto;
+}
+
+.finding-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #e6ebf2;
+  border-radius: 10px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
   scroll-margin-top: 84px;
   scroll-margin-bottom: 24px;
 }
 
-.app-shell tr.finding-row-active > td {
-  background: #fff7e6 !important;
-  animation: finding-row-flash 0.6s ease;
+.finding-card:hover {
+  border-color: var(--brand-line);
 }
 
-.app-shell tr.finding-row-active > td:first-child {
-  box-shadow: inset 3px 0 0 #d48806;
+.finding-card-active {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
 }
 
-.app-shell tr.finding-row-active.click-row:hover > td {
-  background: #ffe7ba !important;
+.finding-card-time {
+  flex: 0 0 auto;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+  white-space: nowrap;
 }
 
-@keyframes finding-row-flash {
-  from { background: #ffe7ba; }
-  to { background: #fff7e6; }
+.finding-card-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 860px) {
+  .findings-board {
+    grid-template-columns: 1fr;
+  }
 }
 
 .pill {
@@ -1762,6 +1889,13 @@ body {
     height: auto;
     min-height: 64px;
     padding: 10px 16px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .header-actions {
+    position: static;
+    transform: none;
   }
 
   .page {

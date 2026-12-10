@@ -109,6 +109,8 @@ const MODEL_OPTIONS = [
 /** 剪辑入口和 JSON 导出先不露出，功能代码保留。 */
 const SHOW_JSON_EXPORT = false;
 const SHOW_CUT_BUTTON = false;
+/** 进度、时间轴和预览工具条先不放在主页面，功能代码保留。 */
+const SHOW_PREVIEW_PANEL = false;
 
 const ASR_ENGINE_OPTIONS = [
   { value: "16k_zh", label: "通用引擎 16k_zh（免费资源包）" },
@@ -254,6 +256,7 @@ export function Shell() {
   const [bootError, setBootError] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
   const [history, setHistory] = useState<Job[]>([]);
   const [revealingId, setRevealingId] = useState("");
   const [job, setJob] = useState<Job | null>(null);
@@ -611,6 +614,8 @@ export function Shell() {
     lastTime.current = 0;
     setEditorOn(Boolean(job.has_edit_plan));
     setCuts(job.cuts ?? []);
+    setPipDismissed(false);
+    setPipPinned(true);
   }, [job]);
 
   const jobId = job?.id;
@@ -712,11 +717,12 @@ export function Shell() {
   const dockedRef = useRef(false);
   const anchorRef = useRef<{ pageTop: number; height: number } | null>(null);
   const [dockWanted, setDockWanted] = useState(false);
-  const [pipPinned, setPipPinned] = useState(false);
+  const [pipPinned, setPipPinned] = useState(true);
   const [pipDismissed, setPipDismissed] = useState(false);
   const [dockHeight, setDockHeight] = useState<number | null>(null);
   const pip = Boolean(mediaUrl) && (dockWanted || pipPinned) && !pipDismissed;
   useEffect(() => {
+    if (!SHOW_PREVIEW_PANEL) return undefined;
     const stage = stageRef.current;
     dockedRef.current = false;
     anchorRef.current = null;
@@ -866,7 +872,7 @@ export function Shell() {
       node.removeEventListener("click", onClick, true);
       node.removeEventListener("drop", onDrop, true);
     };
-  }, [desktopImport, message, uploadReady]);
+  }, [desktopImport, message, uploadReady, uploadOpen]);
 
   async function changeQueue(pause: boolean) {
     if (queueAction) return;
@@ -988,6 +994,7 @@ export function Shell() {
       }
       if (createdJobs.length > 0) {
         message.success(createdJobs.length > 1 ? `已加入队列，共 ${createdJobs.length} 个视频` : "已开始检测");
+        setUploadOpen(false);
       }
       refreshHistory().catch(() => undefined);
     } catch (error) {
@@ -1000,7 +1007,7 @@ export function Shell() {
   function togglePip() {
     if (pip) {
       setPipPinned(false);
-      if (dockWanted) setPipDismissed(true);
+      setPipDismissed(true);
       return;
     }
     const height = stageRef.current?.getBoundingClientRect().height;
@@ -1119,6 +1126,7 @@ export function Shell() {
   function seekTo(finding: Finding) {
     setActiveKey(findingKey(finding));
     setPipDismissed(false);
+    setPipPinned(true);
     seekOriginal(finding.start_sec, false);
   }
 
@@ -1198,185 +1206,16 @@ export function Shell() {
             </Button>
           ) : null}
         </nav>
+        <div className="header-actions">
+          <Button type="primary" icon={<CloudUploadOutlined />} onClick={() => setUploadOpen(true)}>
+            上传视频
+          </Button>
+        </div>
       </header>
       <div className={pip ? "page has-video-pip" : "page"}>
         <Card className="workspace">
+          {SHOW_PREVIEW_PANEL ? (
           <div className="workspace-top">
-            <section className="workspace-upload">
-              <div className="workspace-heading">
-                <span className="workspace-title">上传视频</span>
-              </div>
-              {settings.mock_mode ? (
-                <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="模拟识别已打开，不会请求画面模型和大语言模型，也不会领取口播凭证。" />
-              ) : null}
-              {settings.fault_bad_json ? (
-                <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="测试：每一帧都会按非法 JSON 失败，任务会整段失败，不会请求模型。" />
-              ) : null}
-              {settings.fault_tencent ? (
-                <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="测试：口播会在调用腾讯云时失败，画面识别继续，不会真的请求腾讯云。" />
-              ) : null}
-              {settings.fault_partial_frames ? (
-                <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="测试：第 1、4、7… 帧会调用失败，其余帧照常识别。" />
-              ) : null}
-              {keyNotice ? (
-                <Alert type="error" showIcon style={{ marginBottom: 12 }} message={keyNotice} />
-              ) : null}
-              {!keyNotice && !settings.has_api_key && !settings.mock_mode ? (
-                <Alert
-                  type="info"
-                  showIcon
-                  style={{ marginBottom: 12 }}
-                  message={ACCOUNT_KEY_NOTICE}
-                />
-              ) : null}
-              <div className="slider-row" style={{ marginBottom: 12 }}>
-                <Text>画面模型</Text>
-                <Select
-                  style={{ width: "100%" }}
-                  value={MODEL_OPTIONS.some((item) => item.value === settings.model) ? settings.model : "glm-5.3-flash"}
-                  options={MODEL_OPTIONS}
-                  disabled={uploading}
-                  onChange={(value) => {
-                    void saveSettings({ model: value })
-                      .then(setSettings)
-                      .catch((error: Error) => message.error(error.message));
-                  }}
-                />
-              </div>
-              <div ref={dropRef}>
-                <Dragger
-                  multiple
-                  showUploadList={false}
-                  openFileDialogOnClick={!desktopImport}
-                  disabled={uploading || scanning}
-                  accept="video/*,.mp4,.mov,.mkv,.avi,.webm,.m4v,.flv,.wmv,.mpeg,.mpg,.ts"
-                  beforeUpload={(file) => {
-                    if (uploadingRef.current || scanningRef.current) return Upload.LIST_IGNORE;
-                    if (directoryNamesRef.current.has(file.name) || !isVideoName(file.name)) return Upload.LIST_IGNORE;
-                    const merged = addIncoming([{ file, label: file.name }]);
-                    warnOverflow(merged.overflow);
-                    return Upload.LIST_IGNORE;
-                  }}
-                >
-                  <div className="upload-icon"><CloudUploadOutlined /></div>
-                  <p className="upload-title">{scanning ? "正在读取文件夹…" : "拖拽视频或文件夹到这里，或点击选择"}</p>
-                  <p className="upload-sub">支持 mp4 / mov / mkv / avi / webm 等 · 文件夹会连同子目录里的视频一起加入 · 一次最多 {MAX_PICKED} 个</p>
-                </Dragger>
-              </div>
-              {picked.length > 0 ? (
-                <div className="picked-list">
-                  {picked.map((item) => (
-                    <div className="file-row" key={pickedKey(item)}>
-                      <Text ellipsis={{ tooltip: item.label }}>{item.label}</Text>
-                      <Button
-                        size="small"
-                        type="text"
-                        disabled={uploading}
-                        onClick={() => commitPicked(pickedRef.current.filter((current) => pickedKey(current) !== pickedKey(item)))}
-                      >
-                        移除
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              <Button
-                type="primary"
-                block
-                className="primary-action"
-                loading={uploading}
-                disabled={picked.length === 0}
-                onClick={() => startBatch().catch(() => undefined)}
-              >
-                {picked.length > 1 ? `开始识别（${picked.length} 个）` : "开始识别"}
-              </Button>
-              <div className="queue-actions">
-                <Button
-                  icon={queuePaused ? <CaretRightOutlined /> : <PauseOutlined />}
-                  type={queuePaused ? "primary" : "default"}
-                  disabled={queueAction !== null || (!queuePaused && !hasActiveWork)}
-                  loading={queueAction !== null}
-                  onClick={() => void changeQueue(!queuePaused)}
-                >
-                  {queuePaused ? "开始" : "暂停"}
-                </Button>
-              </div>
-              <Popconfirm
-                title="清空当前队列？"
-                description="正在识别和还在排队的视频会停掉，本地副本一起删除。已经完成的记录保留。"
-                okText="清空"
-                cancelText="取消"
-                okButtonProps={{ danger: true, loading: clearingQueue }}
-                onConfirm={() => clearQueued()}
-              >
-                <Button
-                  danger
-                  block
-                  className="queue-clear"
-                  icon={<DeleteOutlined />}
-                  disabled={!hasActiveWork || clearingQueue || queueAction !== null}
-                  loading={clearingQueue}
-                >
-                  一键清空队列
-                </Button>
-              </Popconfirm>
-              {queuePaused ? (
-                <Paragraph className="hint">识别已暂停。点「开始」后从停下的位置继续，排队的视频也会接着跑。</Paragraph>
-              ) : null}
-              <div className="slider-row">
-                <Text>抽帧密度 {fps} FPS</Text>
-                <Slider min={0.5} max={2} step={0.1} value={fps} onChange={setFps} disabled={uploading} />
-                <Text>并发请求 {concurrency}</Text>
-                <Slider
-                  min={1}
-                  max={MAX_CONCURRENCY}
-                  step={1}
-                  value={boundedConcurrency(concurrency)}
-                  onChange={setConcurrency}
-                  disabled={uploading}
-                />
-              </div>
-              {batch.length > 0 ? (
-                <div style={{ marginTop: 20 }}>
-                  <div className="section-head">
-                    <span className="section-label">本批队列</span>
-                    {totalElapsed ? <span className="elapsed">总耗时 {totalElapsed}</span> : null}
-                  </div>
-                  {batch.map((item) => {
-                    const spent = jobElapsed(item, now);
-                    return (
-                      <div
-                        className={`queue-row${item.id === job?.id ? " is-selected" : ""}`}
-                        key={item.id}
-                        role="button"
-                        tabIndex={0}
-                        aria-current={item.id === job?.id ? "true" : undefined}
-                        onClick={() => {
-                          if (item.id !== job?.id) setSource("media");
-                          setJob(item);
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key !== "Enter" && event.key !== " ") return;
-                          event.preventDefault();
-                          if (item.id !== job?.id) setSource("media");
-                          setJob(item);
-                        }}
-                      >
-                        <Text ellipsis>{item.filename}</Text>
-                        <Space size={4}>
-                          {statusTag(item.status)}
-                          {spent ? <Text type="secondary">{spent}</Text> : null}
-                          {!TERMINAL.includes(item.status) ? <Text type="secondary">{Math.round(item.progress)}%</Text> : null}
-                        </Space>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : null}
-              <Paragraph className="hint">
-                多个视频排队识别，同一时间只处理一个。只报告画面里看得见的文字和口播里明确说出的内容，不根据外观推测。结束后会删除中间图片和临时音频。
-              </Paragraph>
-            </section>
             <section className="workspace-preview">
               <div className="workspace-preview-inner">
                 <div className="workspace-heading">
@@ -1573,7 +1412,10 @@ export function Shell() {
                         icon={<DownloadOutlined />}
                         loading={fileAction === "xlsx"}
                         disabled={job.status !== "done" || fileAction !== null}
-                        onClick={() => void runFileAction("xlsx", async () => { await downloadExport(job.id, "xlsx"); })}
+                        onClick={() => void runFileAction("xlsx", async () => {
+                          await downloadExport(job.id, "xlsx");
+                          message.success("已导出 Excel");
+                        })}
                       >
                         导出 Excel
                       </Button>
@@ -1729,10 +1571,55 @@ export function Shell() {
               </div>
             </section>
           </div>
+          ) : null}
           <section className="workspace-results">
             <div className="workspace-heading">
               <span className="workspace-title">识别结果</span>
             </div>
+            {job && running ? (
+              <div className="job-meta results-status">
+                {job.filename} · {Math.round(job.progress)}%{job.message ? ` · ${job.message}` : ""}
+              </div>
+            ) : null}
+            {job && canRetryFrames(job) ? (
+              <Alert
+                style={{ marginBottom: 12 }}
+                type={job.status === "failed" ? "error" : "warning"}
+                showIcon
+                message={retryNotice(job)}
+                action={
+                  <Button size="small" loading={retryingId === `${job.id}:frames`} onClick={() => retryFrames(job.id)}>
+                    重试失败的 {job.failed_frames} 帧
+                  </Button>
+                }
+              />
+            ) : job && job.error && job.status === "failed" ? (
+              <Alert
+                style={{ marginBottom: 12 }}
+                type="error"
+                showIcon
+                message={job.error === "interrupted" ? "程序退出时任务未完成" : job.error}
+              />
+            ) : null}
+            {job && job.speech_retry ? (
+              <Alert
+                style={{ marginBottom: 12 }}
+                type={job.status === "failed" ? "error" : "warning"}
+                showIcon
+                message={speechRetryNotice(job)}
+                action={
+                  <Button
+                    size="small"
+                    loading={retryingId === `${job.id}:speech`}
+                    onClick={() => retrySpeechPart(job.id, job.speech_retry as "transcribe" | "judge")}
+                  >
+                    {job.speech_retry === "transcribe" ? "重试口播转写" : "重试文字判定"}
+                  </Button>
+                }
+              />
+            ) : job && job.asr_error && job.status !== "failed" ? (
+              <Alert style={{ marginBottom: 12 }} type="warning" showIcon message={job.asr_error} />
+            ) : null}
             {job ? (
               <FindingsTable
                 ref={findingsRef}
@@ -1743,11 +1630,289 @@ export function Shell() {
                 onOpen={seekTo}
               />
             ) : (
-              <div className="findings-empty">还没有识别结果。开始识别后，命中会列在这里。</div>
+              <div className="findings-empty">还没有识别结果。点右上角「上传视频」开始识别后，命中会列在这里。</div>
             )}
           </section>
         </Card>
+        {!SHOW_PREVIEW_PANEL && pip ? (
+          <div className="video-pip">
+            <VideoPane
+              pip
+              onTogglePip={togglePip}
+              mediaUrl={mediaUrl}
+              mimeType={mediaMime}
+              loading={job?.preview_status === "pending"}
+              emptyText={
+                job?.preview_status === "failed" && job.preview_hint
+                  ? job.preview_hint
+                  : "还没有可预览的视频"
+              }
+              onTime={handleTime}
+              onReady={(player) => {
+                seekRef.current = player.seek;
+                if (pendingSeek.current == null) return;
+                const sec = pendingSeek.current;
+                pendingSeek.current = null;
+                player.seek(sec, { play: false });
+              }}
+            />
+          </div>
+        ) : null}
       </div>
+
+      <Drawer
+        title="上传视频"
+        open={uploadOpen}
+        onClose={() => setUploadOpen(false)}
+        width={420}
+        rootClassName="upload-drawer"
+        forceRender
+      >
+            <section className="workspace-upload">
+              {settings.mock_mode ? (
+                <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="模拟识别已打开，不会请求画面模型和大语言模型，也不会领取口播凭证。" />
+              ) : null}
+              {settings.fault_bad_json ? (
+                <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="测试：每一帧都会按非法 JSON 失败，任务会整段失败，不会请求模型。" />
+              ) : null}
+              {settings.fault_tencent ? (
+                <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="测试：口播会在调用腾讯云时失败，画面识别继续，不会真的请求腾讯云。" />
+              ) : null}
+              {settings.fault_partial_frames ? (
+                <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="测试：第 1、4、7… 帧会调用失败，其余帧照常识别。" />
+              ) : null}
+              {keyNotice ? (
+                <Alert type="error" showIcon style={{ marginBottom: 12 }} message={keyNotice} />
+              ) : null}
+              {!keyNotice && !settings.has_api_key && !settings.mock_mode ? (
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 12 }}
+                  message={ACCOUNT_KEY_NOTICE}
+                />
+              ) : null}
+              <div className="slider-row" style={{ marginBottom: 12 }}>
+                <Text>画面模型</Text>
+                <Select
+                  style={{ width: "100%" }}
+                  value={MODEL_OPTIONS.some((item) => item.value === settings.model) ? settings.model : "glm-5.3-flash"}
+                  options={MODEL_OPTIONS}
+                  disabled={uploading}
+                  onChange={(value) => {
+                    void saveSettings({ model: value })
+                      .then(setSettings)
+                      .catch((error: Error) => message.error(error.message));
+                  }}
+                />
+              </div>
+              <div ref={dropRef}>
+                <Dragger
+                  multiple
+                  showUploadList={false}
+                  openFileDialogOnClick={!desktopImport}
+                  disabled={uploading || scanning}
+                  accept="video/*,.mp4,.mov,.mkv,.avi,.webm,.m4v,.flv,.wmv,.mpeg,.mpg,.ts"
+                  beforeUpload={(file) => {
+                    if (uploadingRef.current || scanningRef.current) return Upload.LIST_IGNORE;
+                    if (directoryNamesRef.current.has(file.name) || !isVideoName(file.name)) return Upload.LIST_IGNORE;
+                    const merged = addIncoming([{ file, label: file.name }]);
+                    warnOverflow(merged.overflow);
+                    return Upload.LIST_IGNORE;
+                  }}
+                >
+                  <div className="upload-icon"><CloudUploadOutlined /></div>
+                  <p className="upload-title">{scanning ? "正在读取文件夹…" : "拖拽视频或文件夹到这里，或点击选择"}</p>
+                  <p className="upload-sub">支持 mp4 / mov / mkv / avi / webm 等 · 文件夹会连同子目录里的视频一起加入 · 一次最多 {MAX_PICKED} 个</p>
+                </Dragger>
+              </div>
+              {picked.length > 0 ? (
+                <div className="picked-list">
+                  {picked.map((item) => (
+                    <div className="file-row" key={pickedKey(item)}>
+                      <Text ellipsis={{ tooltip: item.label }}>{item.label}</Text>
+                      <Button
+                        size="small"
+                        type="text"
+                        disabled={uploading}
+                        onClick={() => commitPicked(pickedRef.current.filter((current) => pickedKey(current) !== pickedKey(item)))}
+                      >
+                        移除
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              <Button
+                type="primary"
+                block
+                className="primary-action"
+                loading={uploading}
+                disabled={picked.length === 0}
+                onClick={() => startBatch().catch(() => undefined)}
+              >
+                {picked.length > 1 ? `开始识别（${picked.length} 个）` : "开始识别"}
+              </Button>
+              <div className="queue-actions">
+                <Button
+                  icon={queuePaused ? <CaretRightOutlined /> : <PauseOutlined />}
+                  type={queuePaused ? "primary" : "default"}
+                  disabled={queueAction !== null || (!queuePaused && !hasActiveWork)}
+                  loading={queueAction !== null}
+                  onClick={() => void changeQueue(!queuePaused)}
+                >
+                  {queuePaused ? "开始" : "暂停"}
+                </Button>
+                {running && job ? (
+                  <Button
+                    danger
+                    loading={cancellingJob}
+                    disabled={cancellingJob}
+                    onClick={() => {
+                      if (cancellingJob) return;
+                      setCancellingJob(true);
+                      cancelJob(job.id)
+                        .then(setJob)
+                        .catch((error: Error) => message.error(error.message))
+                        .finally(() => setCancellingJob(false));
+                    }}
+                  >
+                    取消
+                  </Button>
+                ) : null}
+              </div>
+              <Popconfirm
+                title="清空当前队列？"
+                description="正在识别和还在排队的视频会停掉，本地副本一起删除。已经完成的记录保留。"
+                okText="清空"
+                cancelText="取消"
+                okButtonProps={{ danger: true, loading: clearingQueue }}
+                onConfirm={() => clearQueued()}
+              >
+                <Button
+                  danger
+                  block
+                  className="queue-clear"
+                  icon={<DeleteOutlined />}
+                  disabled={!hasActiveWork || clearingQueue || queueAction !== null}
+                  loading={clearingQueue}
+                >
+                  一键清空队列
+                </Button>
+              </Popconfirm>
+              {queuePaused ? (
+                <Paragraph className="hint">识别已暂停。点「开始」后从停下的位置继续，排队的视频也会接着跑。</Paragraph>
+              ) : null}
+              <div className="slider-row">
+                <Text>抽帧密度 {fps} FPS</Text>
+                <Slider min={0.5} max={2} step={0.1} value={fps} onChange={setFps} disabled={uploading} />
+                <Text>并发请求 {concurrency}</Text>
+                <Slider
+                  min={1}
+                  max={MAX_CONCURRENCY}
+                  step={1}
+                  value={boundedConcurrency(concurrency)}
+                  onChange={setConcurrency}
+                  disabled={uploading}
+                />
+              </div>
+              {batch.length > 0 ? (
+                <div style={{ marginTop: 20 }}>
+                  <div className="section-head">
+                    <span className="section-label">本批队列</span>
+                    {totalElapsed ? <span className="elapsed">总耗时 {totalElapsed}</span> : null}
+                  </div>
+                  {batch.map((item) => {
+                    const spent = jobElapsed(item, now);
+                    return (
+                      <div
+                        className={`queue-row${item.id === job?.id ? " is-selected" : ""}`}
+                        key={item.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-current={item.id === job?.id ? "true" : undefined}
+                        onClick={() => {
+                          if (item.id !== job?.id) setSource("media");
+                          setJob(item);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key !== "Enter" && event.key !== " ") return;
+                          event.preventDefault();
+                          if (item.id !== job?.id) setSource("media");
+                          setJob(item);
+                        }}
+                      >
+                        <Text ellipsis>{item.filename}</Text>
+                        <Space size={4}>
+                          {statusTag(item.status)}
+                          {spent ? <Text type="secondary">{spent}</Text> : null}
+                          {!TERMINAL.includes(item.status) ? <Text type="secondary">{Math.round(item.progress)}%</Text> : null}
+                        </Space>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+              <Paragraph className="hint">
+                多个视频排队识别，同一时间只处理一个。只报告画面里看得见的文字和口播里明确说出的内容，不根据外观推测。结束后会删除中间图片和临时音频。
+              </Paragraph>
+
+              {job && job.status === "done" ? (
+                <div className="toolbar">
+                  {SHOW_JSON_EXPORT ? (
+                    <Button
+                      icon={<DownloadOutlined />}
+                      loading={fileAction === "json"}
+                      disabled={fileAction !== null}
+                      onClick={() => void runFileAction("json", async () => { await downloadExport(job.id, "json"); })}
+                    >
+                      导出 JSON
+                    </Button>
+                  ) : null}
+                  <Button
+                    icon={<DownloadOutlined />}
+                    loading={fileAction === "xlsx"}
+                    disabled={fileAction !== null}
+                    onClick={() => void runFileAction("xlsx", async () => {
+                      await downloadExport(job.id, "xlsx");
+                      message.success("已导出 Excel");
+                    })}
+                  >
+                    导出 Excel
+                  </Button>
+                  {batch.length > 1 ? (
+                    <Button
+                      icon={<DownloadOutlined />}
+                      loading={fileAction === "batch-xlsx"}
+                      disabled={!batch.some((item) => item.status === "done") || fileAction !== null}
+                      onClick={() => void runFileAction("batch-xlsx", async () => {
+                        const ready = batch.filter((item) => item.status === "done").length;
+                        await downloadBatchExport(batch.map((item) => item.id));
+                        if (ready < batch.length) {
+                          message.warning(`已导出 ${ready} 个已完成的视频，另外 ${batch.length - ready} 个还在处理`);
+                        } else {
+                          message.success(`已导出 ${ready} 个视频`);
+                        }
+                      })}
+                    >
+                      批量导出 Excel
+                    </Button>
+                  ) : null}
+                  <Button
+                    icon={<FolderOpenOutlined />}
+                    loading={fileAction === "dir"}
+                    disabled={fileAction !== null}
+                    onClick={() => void runFileAction("dir", async () => {
+                      const result = await openDir("exports");
+                      message.success(`已打开 ${result.path}`);
+                    })}
+                  >
+                    打开导出目录
+                  </Button>
+                </div>
+              ) : null}
+            </section>
+      </Drawer>
 
       <Drawer
         title="设置"

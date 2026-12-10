@@ -871,8 +871,6 @@ def reject_company_rule(
 ) -> CompanyRuleSubmission:
     row = _pending(db, actor, submission_id)
     note = (comment or "").strip()
-    if not note:
-        raise DomainError(400, "驳回需要填写原因")
     if len(note) > 200:
         raise DomainError(400, "说明不能超过 200 字")
     row.status = "rejected"
@@ -928,7 +926,7 @@ def batch_review_company_rules(
 
     某一条不存在、已经审过、不是本公司或是自己提交的，记入失败，不影响已经完成的其他条。
     总管理员可以审任意公司的提交，仍然不能审自己提交的。
-    驳回原因和单条一样必填；原因没填或超长时整单不改。
+    驳回原因可以不填。填了就不能超过 200 字，超长时整单不改。
     """
     if action not in ("approve", "reject"):
         raise DomainError(400, "审核动作不正确")
@@ -936,8 +934,6 @@ def batch_review_company_rules(
     if not _reviews_all_companies(actor) and actor.tenant_id is None:
         raise DomainError(403, "没有权限")
     note = (comment or "").strip()
-    if action == "reject" and not note:
-        raise DomainError(400, "驳回需要填写原因")
     if len(note) > 200:
         raise DomainError(400, "说明不能超过 200 字")
     ids = _batch_ids(submission_ids)
