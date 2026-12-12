@@ -10,6 +10,7 @@ from app.core.deepseek import (
     SpeechJudgeError,
     _JSON_FIX,
     chat_url,
+    frame_request_timeout,
     speech_request_timeout,
 )
 
@@ -20,7 +21,8 @@ from app.core.prompts import SPEECH_SYSTEM_PROMPT, SYSTEM_PROMPT, speech_system_
 from app.core.rules import apply_rules
 from app.core.timeutil import format_clock, format_range
 from app.core.transcript import SpeechSentence
-from app.core.ffmpeg import resolve_bin
+from app.core.ffmpeg import FFmpegError, resolve_bin
+from app.core import ffmpeg as ffmpeg_module
 from app.paths import safe_filename
 from app.schemas import MANUAL_REVIEW_NOTE, DetectionRules, Finding, Frame, PhraseRule, RawHit, RunConfig
 
@@ -48,6 +50,14 @@ async def test_wait_while_paused_holds_until_resume_or_cancel():
     resume.clear()
     cancel.set()
     await asyncio.wait_for(wait_while_paused(cancel, resume), timeout=1)
+
+
+async def test_read_exact_stops_when_ffmpeg_pipe_stalls(monkeypatch):
+    monkeypatch.setattr(ffmpeg_module, "_PIPE_STALL_SEC", 0.05)
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"x" * 8)
+    with pytest.raises(FFmpegError, match="没有数据"):
+        await ffmpeg_module._read_exact(stream, 16, asyncio.Event())
 
 
 def test_format_range_matches_required_example():
@@ -668,6 +678,8 @@ def _chat_response(content: str, status: int = 200, reasoning: str | None = None
 
 
 def test_speech_request_waits_longer_than_a_frame():
+    assert frame_request_timeout(15).read == 15
+    assert frame_request_timeout(60).read == 60
     assert speech_request_timeout(60).read == 120
     assert speech_request_timeout(150).read == 150
     assert speech_request_timeout(240).read == 180

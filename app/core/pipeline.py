@@ -309,6 +309,11 @@ async def _run(
             if scan_task is None:
                 spans = []
             else:
+                if not scan_task.done():
+                    await publish(
+                        "recognizing",
+                        f"已识别 {recognized} 帧，正在检查一闪而过的画面（长视频需要几分钟）",
+                    )
                 try:
                     spans = await scan_task
                 except asyncio.CancelledError:
@@ -320,6 +325,10 @@ async def _run(
                 raise JobCancelled()
             flash_frames: list[Frame] = []
             if spans:
+                await publish(
+                    "recognizing",
+                    f"已找到 {len(spans)} 处一闪而过的画面，正在补抽这些帧（需要再解码一遍视频）",
+                )
                 try:
                     flash_frames = await extract_source_frames(
                         video,

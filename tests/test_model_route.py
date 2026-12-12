@@ -329,6 +329,50 @@ async def test_retryable_failure_stays_on_the_same_model(tmp_path, no_sleep):
     assert [item["model"] for item in calls] == [PICTURE_MODEL] * 4
 
 
+async def test_frame_timeout_follows_single_frame_setting(tmp_path, no_sleep):
+    recognizer, _route, _calls = await _run_frames(
+        tmp_path, model=PICTURE_MODEL, percent=0, handler=lambda _calls: _response(VALID)
+    )
+    recognizer.config = RunConfig(
+        api_key="sk-test",
+        model=PICTURE_MODEL,
+        timeout_sec=30,
+        base_url="https://token4u.cc/v1",
+    )
+    seen: dict = {}
+    original = recognizer._complete
+
+    async def spy(client, body, *, timeout=None, attempts=2, budget=None):
+        seen["timeout"] = timeout
+        return await original(client, body, timeout=timeout, attempts=attempts, budget=budget)
+
+    recognizer._complete = spy
+    async with recognizer:
+        await recognizer.recognize(
+            Frame(index=2, start_sec=1, end_sec=2, path=str(tmp_path / "frame.jpg"))
+        )
+    assert seen["timeout"].read == 30
+
+
+async def test_cloudflare_524_is_retried(tmp_path, no_sleep):
+    def handler(calls: list[dict]) -> httpx.Response:
+        if len(calls) == 1:
+            return _response("upstream timeout", status=524)
+        return _response(VALID)
+
+    recognizer, route, calls = await _run_frames(
+        tmp_path, model=PICTURE_MODEL, percent=0, handler=handler
+    )
+    async with recognizer:
+        hits = await recognizer.recognize(
+            Frame(index=2, start_sec=1, end_sec=2, path=str(tmp_path / "frame.jpg"))
+        )
+    assert [item.text for item in hits] == ["¥9.9"]
+    assert len(calls) == 2
+    assert route.stats[PICTURE_MODEL]["http_attempts"] == 2
+    assert route.stats[PICTURE_MODEL]["ok"] == 1
+
+
 async def test_timeout_then_success_is_not_counted_as_timeout(tmp_path, no_sleep):
     def handler(calls: list[dict]) -> httpx.Response:
         if len(calls) == 1:

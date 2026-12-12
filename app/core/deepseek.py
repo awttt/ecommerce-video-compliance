@@ -35,7 +35,8 @@ from app.schemas import DetectionRules, Frame, RawHit, RunConfig
 
 log = logging.getLogger(__name__)
 
-_RETRY_STATUS = {408, 409, 429, 500, 502, 503, 504}
+# 524 是 Cloudflare 在源站迟迟不响应时返回的超时，属于可重试的瞬时故障。
+_RETRY_STATUS = {408, 409, 429, 500, 502, 503, 504, 524}
 # 保留这个名字，是因为口播和画面现在共用同一轮传输次数。
 _SPEECH_ATTEMPTS = TRANSPORT_ATTEMPTS
 _MAX_TOKENS = {"low": 2048, "high": 4096}
@@ -56,6 +57,11 @@ class SpeechJudgeError(RuntimeError):
     def __init__(self, message: str, hits: list[RawHit]):
         super().__init__(message)
         self.hits = hits
+
+
+def frame_request_timeout(timeout_sec: float) -> httpx.Timeout:
+    """单帧画面按设置里的「单帧超时」等待，不受口播下限影响。"""
+    return httpx.Timeout(max(5.0, float(timeout_sec)), connect=10.0)
 
 
 def speech_request_timeout(timeout_sec: float) -> httpx.Timeout:
@@ -159,7 +165,12 @@ class DeepSeekRecognizer:
         try:
             encoded = await asyncio.to_thread(_encode_image, frame.path)
             body = self._body(frame, encoded, model)
-            content = await self._complete_message(client, body, budget=budget)
+            content = await self._complete_message(
+                client,
+                body,
+                budget=budget,
+                timeout=frame_request_timeout(self.config.timeout_sec),
+            )
             try:
                 hits = parse_frame_result(content, frame)
             except ValueError:
@@ -168,7 +179,12 @@ class DeepSeekRecognizer:
                 if "response_format" not in body:
                     retry.pop("response_format", None)
                 retry["messages"].append({"role": "user", "content": _JSON_FIX})
-                content = await self._complete_message(client, retry, budget=budget)
+                content = await self._complete_message(
+                    client,
+                    retry,
+                    budget=budget,
+                    timeout=frame_request_timeout(self.config.timeout_sec),
+                )
                 try:
                     hits = parse_frame_result(content, frame)
                 except ValueError:
@@ -195,7 +211,12 @@ class DeepSeekRecognizer:
             budget = HttpBudget(max_http_per_logical_dispatch())
             try:
                 body = self._speech_body(batch, model)
-                content = await self._complete_message(client, body, budget=budget)
+                content = await self._complete_message(
+                    client,
+                    body,
+                    budget=budget,
+                    timeout=speech_request_timeout(self.config.timeout_sec),
+                )
                 try:
                     batch_hits = parse_speech_result(content, batch, corpus=sentences)
                 except ValueError:
@@ -203,7 +224,12 @@ class DeepSeekRecognizer:
                     if "response_format" not in body:
                         retry.pop("response_format", None)
                     retry["messages"].append({"role": "user", "content": _JSON_FIX})
-                    content = await self._complete_message(client, retry, budget=budget)
+                    content = await self._complete_message(
+                        client,
+                        retry,
+                        budget=budget,
+                        timeout=speech_request_timeout(self.config.timeout_sec),
+                    )
                     batch_hits = parse_speech_result(content, batch, corpus=sentences)
             except asyncio.CancelledError:
                 raise
@@ -223,13 +249,25 @@ class DeepSeekRecognizer:
             raise RuntimeError(errors[0])
         return apply_rules(hits, self.config.rules, sentences=sentences)
 
-    async def _complete_message(self, client: httpx.AsyncClient, body: dict, *, budget: HttpBudget) -> str:
-        timeout = speech_request_timeout(self.config.timeout_sec)
+    async def _complete_message(
+        self,
+        client: httpx.AsyncClient,
+        body: dict,
+        *,
+        budget: HttpBudget,
+        timeout: httpx.Timeout,
+    ) -> str:
         strips = 0
         model = str(body.get("model") or self.config.model)
         while True:
             try:
-                return await self._complete(client, body, timeout=timeout, attempts=_SPEECH_ATTEMPTS, budget=budget)
+                return await self._complete(
+                    client,
+                    body,
+                    timeout=timeout,
+                    attempts=_SPEECH_ATTEMPTS,
+                    budget=budget,
+                )
             except APIStatusError as exc:
                 if (
                     exc.status == 400

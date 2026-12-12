@@ -39,6 +39,11 @@ log = logging.getLogger(__name__)
 
 _PTS_TIME = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 
+# ffmpeg 如果卡住，原来会一直等下去，界面看起来就是停在原地不动。
+# 管道 60 秒没有任何数据、或 180 秒没有写出新画面，就当作失败，交给上层取消或跳过。
+_PIPE_STALL_SEC = 60.0
+_FFMPEG_STALL_SEC = 180.0
+
 _SCALE_DIVISIBLE: bool | None = None
 _ENCODERS: set[str] | None = None
 _VFR_ARGS: list[str] | None = None
@@ -570,11 +575,13 @@ async def extract_frames(
 
         reader = asyncio.create_task(read_stderr())
         yielded: set[int] = set()
+        last_frame_at = time.monotonic()
         try:
             while True:
                 if cancel.is_set():
                     break
                 finished = proc.returncode is not None
+                produced = False
                 for frame in ready_frames(
                     directory,
                     finished=finished,
@@ -582,10 +589,15 @@ async def extract_frames(
                     fps=fps,
                     duration=duration,
                 ):
+                    produced = True
                     yielded.add(frame.index)
                     yield frame
+                if produced:
+                    last_frame_at = time.monotonic()
                 if finished:
                     break
+                if time.monotonic() - last_frame_at > _FFMPEG_STALL_SEC:
+                    raise FFmpegError(f"ffmpeg 抽帧超过 {_FFMPEG_STALL_SEC:.0f} 秒没有新画面，已停止")
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=0.2)
                 except TimeoutError:
@@ -694,15 +706,19 @@ async def extract_one_frame(
 async def _read_exact(stream: asyncio.StreamReader, size: int, cancel: asyncio.Event) -> bytes:
     chunks: list[bytes] = []
     got = 0
+    deadline = time.monotonic() + _PIPE_STALL_SEC
     while got < size:
         if cancel.is_set():
             return b""
         try:
             piece = await asyncio.wait_for(stream.read(size - got), timeout=0.3)
         except TimeoutError:
+            if time.monotonic() >= deadline:
+                raise FFmpegError(f"ffmpeg 读取画面超过 {_PIPE_STALL_SEC:.0f} 秒没有数据，已停止")
             continue
         if not piece:
             break
+        deadline = time.monotonic() + _PIPE_STALL_SEC
         chunks.append(piece)
         got += len(piece)
     return b"".join(chunks)
@@ -918,10 +934,18 @@ async def extract_source_frames(
                     stderr_chunks.pop(0)
 
         reader = asyncio.create_task(read_stderr())
+        last_count = -1
+        last_change = time.monotonic()
         try:
             while proc.returncode is None:
                 if cancel.is_set():
                     break
+                count = sum(1 for _ in directory.glob("flash_*.jpg"))
+                if count != last_count:
+                    last_count = count
+                    last_change = time.monotonic()
+                if time.monotonic() - last_change > _FFMPEG_STALL_SEC:
+                    raise FFmpegError(f"ffmpeg 补抽闪帧超过 {_FFMPEG_STALL_SEC:.0f} 秒没有新画面，已停止")
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=0.3)
                 except TimeoutError:

@@ -5,7 +5,7 @@
 #define MyAppName "御镜视频审核系统"
 #define MyAppExeName "VideoCompliance.exe"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.16"
+  #define MyAppVersion "0.1.17"
 #endif
 #define MyLangFile AddBackslash(SourcePath) + "ChineseSimplified.isl"
 
